@@ -464,8 +464,8 @@ impl<'a> Ev<'a, '_> {
                 Val::Map(MapRef::Lazy(self.new_obj(entries, env.clone(), cur.clone(), self.cur_path())))
             }
             NodeKind::Ref(r) => self.resolve_ref(r, cur, node.span)?,
-            NodeKind::Param(name) => match self.ctx.params.get(name) {
-                Some(v) => from_value(v),
+            NodeKind::Param { name, path } => match self.ctx.params.get(name) {
+                Some(v) => self.walk(from_value(v), path, node.span)?,
                 None => {
                     return Err(self.err(
                         node.span,
@@ -659,14 +659,14 @@ impl<'a> Ev<'a, '_> {
             }
             "default" => {
                 arity(2, "(default $이름 기본값)")?;
-                let NodeKind::Param(p) = &args[0].kind else {
+                let NodeKind::Param { name: p, path } = &args[0].kind else {
                     return Err(self.err(
                         args[0].span,
                         "default 의 첫 인자는 $플레이스홀더여야 합니다",
                     ));
                 };
                 return match self.ctx.params.get(p) {
-                    Some(v) => Ok(from_value(v)),
+                    Some(v) => self.walk(from_value(v), path, args[0].span),
                     None => self.eval(&args[1], env, cur),
                 };
             }

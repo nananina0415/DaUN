@@ -64,7 +64,9 @@ impl<'de> de::Deserializer<'de> for Value {
         }
     }
 
-    /// 열거형은 문자열(단위 variant)만: `position: "top"` → `Position::Top`
+    /// 열거형
+    /// - 문자열 → 단위 variant: `position: "top"` → `Position::Top`
+    /// - 키 하나짜리 맵 → 내용이 있는 variant: `grid: { cells: [2, 2] }` → `Layout::Grid { .. }`
     fn deserialize_enum<V: Visitor<'de>>(
         self,
         name: &'static str,
@@ -73,8 +75,12 @@ impl<'de> de::Deserializer<'de> for Value {
     ) -> Result<V::Value, DeError> {
         match self {
             Value::Str(s) => v.visit_enum(s.into_deserializer()),
+            Value::Map(mut m) if m.len() == 1 => {
+                let (tag, content) = m.pop().expect("len 1");
+                v.visit_enum(EnumMap { tag, content })
+            }
             other => Err(DeError(format!(
-                "{name} 에는 문자열이 와야 합니다 (받은 값: {})",
+                "{name} 에는 문자열이나 키 하나짜리 맵이 와야 합니다 (받은 값: {})",
                 other.type_name()
             ))),
         }
@@ -117,5 +123,114 @@ impl Serialize for Value {
                 map.end()
             }
         }
+    }
+}
+
+/// 키 하나짜리 맵으로 쓴 열거형: `{ 태그: 내용 }`
+struct EnumMap {
+    tag: String,
+    content: Value,
+}
+
+impl<'de> de::EnumAccess<'de> for EnumMap {
+    type Error = DeError;
+    type Variant = Value;
+
+    fn variant_seed<S: de::DeserializeSeed<'de>>(
+        self,
+        seed: S,
+    ) -> Result<(S::Value, Value), DeError> {
+        let tag = seed.deserialize(IntoDeserializer::<DeError>::into_deserializer(self.tag))?;
+        Ok((tag, self.content))
+    }
+}
+
+impl<'de> de::VariantAccess<'de> for Value {
+    type Error = DeError;
+
+    fn unit_variant(self) -> Result<(), DeError> {
+        match self {
+            Value::Null => Ok(()),
+            other => Err(DeError(format!(
+                "내용이 없는 항목인데 값이 있습니다 (받은 값: {})",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn newtype_variant_seed<S: de::DeserializeSeed<'de>>(
+        self,
+        seed: S,
+    ) -> Result<S::Value, DeError> {
+        seed.deserialize(self)
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value, DeError> {
+        de::Deserializer::deserialize_seq(self, v)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        v: V,
+    ) -> Result<V::Value, DeError> {
+        de::Deserializer::deserialize_map(self, v)
+    }
+}
+
+/// 다른 형식에서, 또는 사용자 구조체 안의 필드(`props: Map<String, Value>`)로 `Value` 를 읽는다.
+impl<'de> serde::Deserialize<'de> for Value {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Value;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("syml 값")
+            }
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_none<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+                serde::Deserialize::deserialize(d)
+            }
+            fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+                Ok(Value::Bool(b))
+            }
+            fn visit_i64<E>(self, i: i64) -> Result<Value, E> {
+                Ok(Value::Int(i))
+            }
+            fn visit_u64<E: de::Error>(self, u: u64) -> Result<Value, E> {
+                i64::try_from(u)
+                    .map(Value::Int)
+                    .map_err(|_| E::custom(format!("정수 {u} 가 i64 범위를 넘습니다")))
+            }
+            fn visit_f64<E>(self, f: f64) -> Result<Value, E> {
+                Ok(Value::Float(f))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+                Ok(Value::Str(s.to_owned()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<Value, E> {
+                Ok(Value::Str(s))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(x) = a.next_element()? {
+                    out.push(x);
+                }
+                Ok(Value::List(out))
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some((k, v)) = a.next_entry::<String, Value>()? {
+                    out.push((k, v));
+                }
+                Ok(Value::Map(out))
+            }
+        }
+        d.deserialize_any(V)
     }
 }

@@ -533,3 +533,89 @@ label: null
         "계산 결과(float)는 u32 필드에 안 들어간다: {e}"
     );
 }
+
+#[test]
+fn deserialize_single_key_map_enum() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[serde(rename_all = "lowercase", deny_unknown_fields)]
+    enum Layout {
+        Grid { cells: [u16; 2] },
+        Layer(Vec<String>),
+        Pair(u8, u8),
+        Empty,
+    }
+    #[derive(serde::Deserialize, Debug)]
+    struct Doc {
+        items: Vec<Layout>,
+    }
+    let d: Doc = syml::from_str(
+        r#"
+items:
+  - grid: { cells: [12, 4] }
+  - layer: ["a", "b"]
+  - pair: [1, 2]
+  - "empty"
+  - empty: null
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        d.items,
+        [
+            Layout::Grid { cells: [12, 4] },
+            Layout::Layer(vec!["a".into(), "b".into()]),
+            Layout::Pair(1, 2),
+            Layout::Empty,
+            Layout::Empty,
+        ]
+    );
+
+    let e = syml::from_str::<Doc>("items:\n  - grid: {}\n    layer: []").unwrap_err();
+    assert!(e.message.contains("키 하나짜리"), "{e}");
+    let e = syml::from_str::<Doc>("items:\n  - tile: {}").unwrap_err();
+    assert!(e.message.contains("tile"), "{e}");
+}
+
+#[test]
+fn param_paths() {
+    let mut ctx = Context::new();
+    ctx.set_param(
+        "theme",
+        Value::Map(vec![
+            (
+                "color".into(),
+                Value::Map(vec![("accent".into(), s("#336699"))]),
+            ),
+            ("space".into(), Value::List(vec![int(0), int(4), int(8)])),
+        ]),
+    );
+    let v = ctx
+        .eval_one("a: $theme.color.accent\nb: (calc $theme.space.2 * 2)\nc: (default $props.x 1)")
+        .unwrap();
+    assert_eq!(at(&v, "a"), &s("#336699"));
+    assert_eq!(at(&v, "b"), &float(16.0));
+    assert_eq!(at(&v, "c"), &int(1));
+    let e = ctx.eval_one("a: $theme.color.nope").unwrap_err();
+    assert!(e.message.contains("nope"), "{e}");
+}
+
+#[test]
+fn value_is_deserializable() {
+    #[derive(serde::Deserialize)]
+    struct Holder {
+        props: Value,
+        args: Vec<Value>,
+    }
+    let h: Holder = syml::from_str("props: { a: 1, b: [true, null] }\nargs: [\"x\", 2.5]").unwrap();
+    assert_eq!(
+        h.props,
+        Value::Map(vec![
+            ("a".into(), int(1)),
+            (
+                "b".into(),
+                Value::List(vec![Value::Bool(true), Value::Null])
+            ),
+        ])
+    );
+    assert_eq!(h.args, [s("x"), float(2.5)]);
+}

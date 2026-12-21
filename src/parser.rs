@@ -445,7 +445,13 @@ impl<'s> Parser<'s> {
                 if !self.peek().is_some_and(is_ident_start) {
                     return Err(self.err(self.pos, "$ 다음에 이름이 와야 합니다"));
                 }
-                NodeKind::Param(self.ident().to_string())
+                {
+                    let name = self.ident().to_string();
+                    NodeKind::Param {
+                        name,
+                        path: self.path_tail()?,
+                    }
+                }
             }
             Some(c) if c.is_ascii_digit() => self.number()?,
             Some(b'-') if self.peek_n(1).is_some_and(|c| c.is_ascii_digit()) => self.number()?,

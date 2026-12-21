@@ -58,6 +58,12 @@ impl Context {
         docs.iter().map(|d| eval::eval_doc(self, src, d)).collect()
     }
 
+    /// 이미 파싱한 문서들(`parse` 결과)을 평가한다. 같은 소스를 매개변수만 바꿔 여러 번 평가할 때 쓴다.
+    /// `src` 는 그 문서들을 만든 원문이어야 한다 (오류 위치 계산용).
+    pub fn eval_parsed(&self, src: &str, docs: &[ast::Node]) -> Result<Vec<Value>, Error> {
+        docs.iter().map(|d| eval::eval_doc(self, src, d)).collect()
+    }
+
     /// 문서가 정확히 하나인 소스를 평가한다.
     pub fn eval_one(&self, src: &str) -> Result<Value, Error> {
         let mut docs = self.eval(src)?;

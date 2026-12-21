@@ -30,8 +30,11 @@ pub enum NodeKind {
     Map(Vec<Entry>),
     /// `@a.b`, `@.x`, `@..x`
     Ref(Ref),
-    /// `$name`
-    Param(String),
+    /// `$name`, `$name.a.0`
+    Param {
+        name: String,
+        path: Vec<Seg>,
+    },
     /// 지역 변수와 그 안의 경로: `u`, `u.hp`, `u.0`
     Var {
         name: String,

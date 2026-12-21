@@ -1,4 +1,4 @@
-# syml
+# SYML
 
 YAML 모양의 데이터에 S-expression 식을 더한 작은 선언형 설정 언어, 그리고 그 Rust 파서·평가기.
 
@@ -54,7 +54,7 @@ YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML
 | `# …` | 주석 |
 | `---` | 문서 구분 |
 | `@a.b.0`, `@.x`, `@..x` | 참조: 절대, 같은 맵, 위 맵 (숫자는 리스트 인덱스, 0부터) |
-| `$name` | 플레이스홀더 (애플리케이션이 넣어 줌) |
+| `$name`, `$name.a.b` | 플레이스홀더 (애플리케이션이 넣어 줌)와 그 안의 경로 |
 | `_key: 값` | 비공개 키: 참조할 수 있지만 결과에서는 빠짐 |
 | `(f a b)` | 함수 호출 |
 | `(calc a + b)`, `(int …)`, `(bool …)` | 중위 수식 (`(int …)` 등은 결과를 그 타입으로) |
@@ -122,6 +122,8 @@ position: "top"
 assert_eq!(bar.height, 32);
 ```
 
+열거형은 문자열(`"top"`)이면 내용 없는 항목, 키 하나짜리 맵(`grid: { cells: [2, 2] }`)이면 그 이름의 항목과 내용으로 읽힌다(serde의 기본 외부 태그 방식).
+
 | API | |
 |---|---|
 | `eval(src)` / `eval_one(src)` | 모든 문서 / 문서 하나를 평가 |
@@ -130,6 +132,7 @@ assert_eq!(bar.height, 32);
 | `Context::set_param(name, value)` | `$name` 값 |
 | `Context::register(name, f)` | 호스트 함수 `Fn(&[Value]) -> Result<Value, String>` (내장 이름은 등록 불가) |
 | `Context::eval_file(path)` | 파일 평가. 오류에 파일 이름이 붙는다 |
+| `parse(src)` + `Context::eval_parsed(src, &docs)` | 한 번 파싱해 두고 매개변수만 바꿔 여러 번 평가 |
 | `Value::pointer("a.b.0")` | 결과 탐색 |
 
 오류는 위치와 참조 경로를 함께 보여 준다:
