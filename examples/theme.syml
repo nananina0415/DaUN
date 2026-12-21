@@ -1,5 +1,4 @@
-# tabshell 테마 예시. oklch, tone, mix 는 tabshell 이 등록하는 호스트 함수.
-# (tabshell/examples/theme.toml 과 같은 의도를 syml 로 쓴 것)
+# UI 테마 예시. oklch, tone, mix 는 애플리케이션이 등록하는 호스트 함수라고 가정한다.
 
 meta: { name: "violet-night", mode: "dark" }
 

@@ -34,7 +34,7 @@ fn units_example() {
 
 #[test]
 fn theme_example() {
-    // tabshell 이 등록할 색 함수의 흉내: 색을 "oklch(l c h)" 문자열로 다룬다.
+    // 애플리케이션이 등록할 색 함수의 흉내: 색을 "oklch(l c h)" 문자열로 다룬다.
     let mut ctx = Context::new();
     ctx.register("oklch", |a| {
         let n: Vec<f64> = a
@@ -72,4 +72,51 @@ fn theme_example() {
         .unwrap();
     assert!((active - 0.18).abs() < 1e-9);
     assert_eq!(v.pointer("taskbar.tab.text_color"), v.pointer("color.text"));
+}
+
+#[test]
+fn readme_example() {
+    let readme =
+        std::fs::read_to_string(format!("{}/README.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let start = readme.find("```syml\n").unwrap() + "```syml\n".len();
+    let src = &readme[start..start + readme[start..].find("```").unwrap()];
+    let mut ctx = Context::new();
+    ctx.set_param("difficulty", 1.5)
+        .set_param("hardcore", false);
+    let v = ctx.eval_one(src).unwrap_or_else(|e| panic!("{e}"));
+    let expected = Value::Map(vec![
+        (
+            "units".into(),
+            Value::Map(vec![
+                (
+                    "goblin".into(),
+                    Value::Map(vec![
+                        ("hp".into(), Value::Int(120)),
+                        ("speed".into(), Value::Float(1.0)),
+                    ]),
+                ),
+                (
+                    "orc".into(),
+                    Value::Map(vec![
+                        ("hp".into(), Value::Int(150)),
+                        ("speed".into(), Value::Float(1.0)),
+                    ]),
+                ),
+            ]),
+        ),
+        (
+            "loot".into(),
+            Value::List(vec![
+                Value::Map(vec![
+                    ("unit".into(), Value::Str("goblin".into())),
+                    ("gold".into(), Value::Int(12)),
+                ]),
+                Value::Map(vec![
+                    ("unit".into(), Value::Str("orc".into())),
+                    ("gold".into(), Value::Int(15)),
+                ]),
+            ]),
+        ),
+    ]);
+    assert_eq!(v, expected);
 }

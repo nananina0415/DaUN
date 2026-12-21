@@ -1042,18 +1042,19 @@ impl<'a> Ev<'a, '_> {
                 at_least(2, "(get 값 키 …)")?;
                 let mut cur = v[0].clone();
                 for (i, k) in v.iter().enumerate().skip(1) {
-                    let seg =
-                        match k {
-                            Val::Str(s) => Seg::Key(s.to_string()),
-                            Val::Int(n) if *n >= 0 => Seg::Index(*n as usize),
-                            other => return Err(self.err(
+                    let seg = match k {
+                        Val::Str(s) => Seg::Key(s.to_string()),
+                        Val::Int(n) if *n >= 0 => Seg::Index(*n as usize),
+                        other => {
+                            return Err(self.err(
                                 at(i),
                                 format!(
                                     "get 의 키는 문자열이나 0 이상 정수여야 합니다 (받은 값: {})",
                                     tname(other)
                                 ),
-                            )),
-                        };
+                            ))
+                        }
+                    };
                     cur = self.walk(cur, std::slice::from_ref(&seg), at(i))?;
                 }
                 cur

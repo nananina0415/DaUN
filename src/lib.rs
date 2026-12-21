@@ -1,31 +1,4 @@
-//! # syml
-//!
-//! YAML 모양의 데이터 + S-expression 식. 명세는 저장소의 `SPEC.md`.
-//!
-//! ```
-//! let v = syml::eval_one(r#"
-//! base: { hp: 100 }
-//! goblin:
-//!   ...@base
-//!   hp: (int @base.hp * 0.8)
-//! "#).unwrap();
-//! assert_eq!(v.pointer("goblin.hp"), Some(&syml::Value::Int(80)));
-//! ```
-//!
-//! 호스트 함수와 플레이스홀더:
-//!
-//! ```
-//! use syml::{Context, Value};
-//!
-//! let mut ctx = Context::new();
-//! ctx.set_param("difficulty", 2.0)
-//!    .register("double", |args| match args {
-//!        [x] => Ok(Value::Float(x.as_f64().ok_or("숫자가 와야 합니다")? * 2.0)),
-//!        _ => Err("인자는 하나".into()),
-//!    });
-//! let v = ctx.eval_one("hp: (double (calc 10 * $difficulty))").unwrap();
-//! assert_eq!(v.get("hp"), Some(&Value::Float(40.0)));
-//! ```
+#![doc = include_str!("../README.md")]
 
 pub mod ast;
 #[cfg(feature = "serde")]

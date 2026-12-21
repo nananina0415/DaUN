@@ -3,6 +3,11 @@ name = "syml"
 version = "0.1.0"
 edition = "2021"
 description = "syml: YAML-shaped data with S-expression formulas, references and placeholders"
+license = "Apache-2.0"
+repository = "https://github.com/nananina0415/syml"
+readme = "README.md"
+keywords = ["config", "configuration", "s-expression", "language"]
+categories = ["config", "parser-implementations"]
 publish = false
 
 [features]
