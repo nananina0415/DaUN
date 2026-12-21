@@ -8,7 +8,6 @@ repository = "https://github.com/nananina0415/DaUN"
 readme = "README.md"
 keywords = ["notation", "configuration", "declarative", "s-expression", "serde"]
 categories = ["config", "parser-implementations"]
-publish = false
 
 [features]
 default = ["serde"]
