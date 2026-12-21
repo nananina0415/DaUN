@@ -37,7 +37,7 @@ loot: (for id in (keys @units)
 
 - **따옴표 없는 문자열이 없다.** `position: top` 은 오류다 (`"top"` 으로 써야 한다).
   YAML 처럼 `no` 가 false 로, `#7C5CFF` 가 주석으로, `0755` 가 8진수로 조용히 바뀌는 일이 없다.
-- **참조**: 문서 안의 다른 값을 `@a.b` (절대), `@.x` (같은 맵), `@..x` (한 단계 위) 로 가리킨다.
+- **참조**: 문서 안의 다른 값을 `@a.b` (절대), `@.x` (같은 맵), `@..x` (한 단계 위) 로, 레이블을 붙인 다른 문서의 값을 `@@레이블.a.b` 로 가리킨다.
 - **식**: `(함수 인자…)` 형태. 조건 `if` `when`, 반복 `for`, 지역 변수 `let`, 중위 수식 `(calc a + b * 2)`.
 - **계산은 실수**로 하고, 정수는 `(int …)` `(div a b)` `(round x)` 처럼 명시해서 만든다.
 - **구조 생성**: `...` 펼치기(템플릿 상속), 조건이 거짓이면 키·항목이 빠지는 `when`, 계산된 키.
@@ -55,8 +55,9 @@ YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML
 | `"문자열"`, `"""여러 줄"""` | 문자열 (항상 따옴표) |
 | `32`, `0.5`, `1e3`, `true`, `null` | 숫자, bool, null |
 | `# …` | 주석 |
-| `---` | 문서 구분 |
+| `---`, `--- 레이블` | 문서 구분. 레이블을 붙이면 다른 문서에서 `@@레이블` 로 참조할 수 있다 |
 | `@a.b.0`, `@.x`, `@..x` | 참조: 절대, 같은 맵, 위 맵 (숫자는 리스트 인덱스, 0부터) |
+| `@@레이블.a.b` | 다른 문서 참조 |
 | `$name`, `$name.a.b` | 플레이스홀더 (애플리케이션이 넣어 줌)와 그 안의 경로 |
 | `_key: 값` | 비공개 키: 참조할 수 있지만 결과에서는 빠짐 |
 | `(f a b)` | 함수 호출 |
@@ -68,6 +69,23 @@ YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML
 `len range keys get concat merge fmt`.
 
 자세한 규칙은 [SPEC.md](SPEC.md).
+
+## 문서 나누기
+
+한 파일을 `---` 로 여러 문서로 나눌 수 있고, `--- 레이블` 로 이름을 붙이면 다른 문서에서 `@@레이블.경로` 로 참조한다. 레이블이 `_` 로 시작하는 문서는 공유 정의용으로, 결과에서 빠진다.
+
+```daun
+--- tokens
+color: { bg: { surface: "#111111", hover: "#222222" } }
+radius: 8
+
+--- style
+_bg: @@tokens.color.bg
+default: { background: @_bg.surface, radius: @@tokens.radius }
+hover:   { background: @_bg.hover,   radius: @@tokens.radius }
+```
+
+`@@` 경로가 길어지면 위의 `_bg` 처럼 **`_` 키로 별칭을 만들어 쓴다.** `_` 키는 참조만 되고 결과에는 나오지 않으며, 별칭은 값을 복사하지 않고 그 위치를 가리킨다.
 
 ## Rust 라이브러리
 
@@ -130,8 +148,9 @@ assert_eq!(bar.height, 32);
 | API | |
 |---|---|
 | `eval(src)` / `eval_one(src)` | 모든 문서 / 문서 하나를 평가 |
+| `Context::eval_labeled(src)` | 문서마다 `(레이블, 값)` |
 | `from_str::<T>(src)` | 평가해서 serde 구조체로 |
-| `parse(src)` | 평가하지 않고 구문 트리만 (`ast::Node`, 원본 위치 포함) |
+| `parse(src)` | 평가하지 않고 구문 트리만 (`ast::Document`: 레이블과 내용, 원본 위치 포함) |
 | `Context::set_param(name, value)` | `$name` 값 |
 | `Context::register(name, f)` | 호스트 함수 `Fn(&[Value]) -> Result<Value, String>` (내장 이름은 등록 불가) |
 | `Context::eval_file(path)` | 파일 평가. 오류에 파일 이름이 붙는다 |
@@ -150,7 +169,7 @@ theme.daun:3:5: 순환 참조입니다
 ## 상태
 
 v0. 문법과 API 가 바뀔 수 있다. 오류 메시지는 한국어다.
-사용자 정의 함수, `import`, 문서 사이 참조는 아직 없다.
+사용자 정의 함수와 `import` 는 아직 없다.
 
 예시: [`examples/units.daun`](examples/units.daun) (게임 데이터), [`examples/theme.daun`](examples/theme.daun) (UI 테마)
 

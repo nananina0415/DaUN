@@ -39,6 +39,8 @@ pub(crate) struct Parser<'s> {
     src: &'s str,
     b: &'s [u8],
     pos: usize,
+    /// 이미 나온 문서 레이블
+    labels: HashSet<String>,
 }
 
 impl<'s> Parser<'s> {
@@ -47,6 +49,7 @@ impl<'s> Parser<'s> {
             src,
             b: src.as_bytes(),
             pos: 0,
+            labels: HashSet::new(),
         }
     }
 
@@ -177,23 +180,43 @@ impl<'s> Parser<'s> {
 
     // ── 파일 / 문서 ────────────────────────────────────────────
 
-    pub(crate) fn parse_file(&mut self) -> R<Vec<Node>> {
-        let mut docs = Vec::new();
+    pub(crate) fn parse_file(&mut self) -> R<Vec<Document>> {
+        let mut docs: Vec<Document> = Vec::new();
         self.skip_blank_lines();
+        let mut label = None;
         if self.is_doc_sep() {
-            self.pos += 3;
-            self.end_line()?;
+            label = self.doc_sep()?;
         }
         loop {
-            let (node, more) = self.parse_document()?;
-            docs.push(node);
+            let (body, more, next) = self.parse_document()?;
+            docs.push(Document { label, body });
             if !more {
                 return Ok(docs);
             }
+            label = next;
         }
     }
 
-    fn parse_document(&mut self) -> R<(Node, bool)> {
+    /// `---` 와 뒤따르는 레이블(선택)을 읽는다. 레이블은 파일 안에서 겹칠 수 없다.
+    fn doc_sep(&mut self) -> R<Option<String>> {
+        self.pos += 3;
+        self.skip_spaces();
+        let label = if self.peek().is_some_and(is_ident_start) {
+            let at = self.pos;
+            let name = self.ident().to_string();
+            if !self.labels.insert(name.clone()) {
+                return Err(self.err(at, format!("레이블 '{name}' 이 이미 있습니다")));
+            }
+            Some(name)
+        } else {
+            None
+        };
+        self.end_line()?;
+        Ok(label)
+    }
+
+    /// (문서 내용, 뒤에 문서가 더 있는지, 다음 문서의 레이블)
+    fn parse_document(&mut self) -> R<(Node, bool, Option<String>)> {
         self.skip_blank_lines();
         let start = self.pos;
         let empty = |p: &Self| Node {
@@ -201,25 +224,23 @@ impl<'s> Parser<'s> {
             span: p.span_from(start),
         };
         if self.eof() {
-            return Ok((empty(self), false));
+            return Ok((empty(self), false, None));
         }
         if self.is_doc_sep() {
             let n = empty(self);
-            self.pos += 3;
-            self.end_line()?;
-            return Ok((n, true));
+            let next = self.doc_sep()?;
+            return Ok((n, true, next));
         }
         if self.measure_indent()? != 0 {
             return Err(self.err(self.pos, "문서 최상위는 들여쓰기 없이 시작해야 합니다"));
         }
         let node = self.parse_block(0)?;
         if self.eof() {
-            return Ok((node, false));
+            return Ok((node, false, None));
         }
         if self.is_doc_sep() {
-            self.pos += 3;
-            self.end_line()?;
-            return Ok((node, true));
+            let next = self.doc_sep()?;
+            return Ok((node, true, next));
         }
         self.measure_indent()?;
         Err(self.err(self.pos, "들여쓰기가 맞지 않거나 예상치 못한 내용입니다"))
@@ -607,6 +628,19 @@ impl<'s> Parser<'s> {
     fn reference(&mut self) -> R<Ref> {
         let at = self.pos;
         self.pos += 1; // '@'
+        if self.peek() == Some(b'@') {
+            // @@레이블.경로: 다른 문서
+            self.pos += 1;
+            if !self.peek().is_some_and(is_ident_start) {
+                return Err(self.err(at, "@@ 다음에 문서 레이블이 와야 합니다"));
+            }
+            let doc = self.ident().to_string();
+            return Ok(Ref {
+                doc: Some(doc),
+                up: None,
+                path: self.path_tail()?,
+            });
+        }
         let mut dots = 0;
         while self.peek() == Some(b'.') {
             dots += 1;
@@ -618,7 +652,11 @@ impl<'s> Parser<'s> {
             .map_err(|_| self.err(at, "@ 다음에 참조 경로가 와야 합니다"))?;
         let mut path = vec![first];
         path.extend(self.path_tail()?);
-        Ok(Ref { up, path })
+        Ok(Ref {
+            doc: None,
+            up,
+            path,
+        })
     }
 
     fn seg(&mut self) -> R<Seg> {

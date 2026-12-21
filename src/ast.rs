@@ -72,8 +72,18 @@ pub enum Key {
     Computed(Node),
 }
 
+/// 문서 하나: `---` 로 나뉜 구간. `--- 이름` 으로 레이블을 붙일 수 있다.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Document {
+    /// `--- tokens` 의 `tokens`. `_` 로 시작하면 참조만 되고 결과에서는 빠진다.
+    pub label: Option<String>,
+    pub body: Node,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ref {
+    /// `@@레이블.경로` 의 레이블. `None` 이면 지금 문서.
+    pub doc: Option<String>,
     /// `None`: 문서 최상위부터 (`@a`). `Some(0)`: 지금 맵 (`@.a`). `Some(1)`: 한 단계 위 (`@..a`).
     pub up: Option<usize>,
     pub path: Vec<Seg>,

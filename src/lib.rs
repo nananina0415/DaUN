@@ -52,16 +52,30 @@ impl Context {
         self
     }
 
-    /// 모든 문서(`---` 로 구분)를 평가한다.
+    /// 모든 문서(`---` 로 구분)를 평가한다. 레이블이 `_` 로 시작하는 문서는 결과에서 빠진다.
     pub fn eval(&self, src: &str) -> Result<Vec<Value>, Error> {
+        Ok(self
+            .eval_labeled(src)?
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect())
+    }
+
+    /// `eval` 과 같지만 문서마다 레이블(`--- 이름`, 없으면 `None`)을 함께 돌려준다.
+    pub fn eval_labeled(&self, src: &str) -> Result<Vec<(Option<String>, Value)>, Error> {
         let docs = parse(src)?;
-        docs.iter().map(|d| eval::eval_doc(self, src, d)).collect()
+        eval::eval_docs(self, src, &docs)
     }
 
     /// 이미 파싱한 문서들(`parse` 결과)을 평가한다. 같은 소스를 매개변수만 바꿔 여러 번 평가할 때 쓴다.
     /// `src` 는 그 문서들을 만든 원문이어야 한다 (오류 위치 계산용).
-    pub fn eval_parsed(&self, src: &str, docs: &[ast::Node]) -> Result<Vec<Value>, Error> {
-        docs.iter().map(|d| eval::eval_doc(self, src, d)).collect()
+    /// 결과는 `eval_labeled` 와 같은 모양이고, 문서 사이 참조(`@@레이블`)는 넘긴 문서들 안에서만 찾는다.
+    pub fn eval_parsed(
+        &self,
+        src: &str,
+        docs: &[ast::Document],
+    ) -> Result<Vec<(Option<String>, Value)>, Error> {
+        eval::eval_docs(self, src, docs)
     }
 
     /// 문서가 정확히 하나인 소스를 평가한다.
@@ -94,8 +108,8 @@ impl Context {
     }
 }
 
-/// 구문 트리만 만든다 (평가하지 않음). 문서마다 노드 하나.
-pub fn parse(src: &str) -> Result<Vec<ast::Node>, Error> {
+/// 구문 트리만 만든다 (평가하지 않음). 문서마다 레이블과 내용 하나.
+pub fn parse(src: &str) -> Result<Vec<ast::Document>, Error> {
     parser::Parser::new(src).parse_file()
 }
 

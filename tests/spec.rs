@@ -331,7 +331,7 @@ fn calc_is_sugar_for_prefix() {
             other => format!("{other:?}"),
         }
     }
-    assert_eq!(shape(&a[0]), shape(&b[0]));
+    assert_eq!(shape(&a[0].body), shape(&b[0].body));
 }
 
 #[test]
@@ -618,4 +618,94 @@ fn value_is_deserializable() {
         ])
     );
     assert_eq!(h.args, [s("x"), float(2.5)]);
+}
+
+// ── 문서 레이블 ──────────────────────────────────────────────
+
+fn labeled(src: &str) -> Vec<(Option<String>, Value)> {
+    Context::new()
+        .eval_labeled(src)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn 레이블을_붙인_문서를_다른_문서에서_참조한다() {
+    let docs = labeled(
+        r##"--- tokens
+accent: "#336699"
+space: [0, 4, 8]
+---
+plain: 1
+--- style
+bg: @@tokens.accent
+gap: @@tokens.space.2
+all: @@tokens
+"##,
+    );
+    let labels: Vec<Option<&str>> = docs.iter().map(|(l, _)| l.as_deref()).collect();
+    assert_eq!(labels, [Some("tokens"), None, Some("style")]);
+    let style = &docs[2].1;
+    assert_eq!(at(style, "bg"), &s("#336699"));
+    assert_eq!(at(style, "gap"), &int(8));
+    assert_eq!(at(style, "all.space.1"), &int(4));
+    // 레이블 없는 문서는 지금처럼 쓴다
+    assert_eq!(at(&docs[1].1, "plain"), &int(1));
+}
+
+#[test]
+fn 밑줄_레이블_문서는_결과에서_빠지고_참조는_된다() {
+    let v = eval("--- _shared\nradius: 8\n---\nr: @@_shared.radius").unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!(at(&v[0], "r"), &int(8));
+}
+
+#[test]
+fn 다른_문서의_비공개_키와_밑줄_별칭을_쓴다() {
+    let docs = labeled(
+        "--- tokens\n_hue: 250\ncolor: { bg: { surface: \"#111\", hover: \"#222\" } }\n--- style\n_bg: @@tokens.color.bg\nhue: @@tokens._hue\nhover: @_bg.hover",
+    );
+    let style = &docs[1].1;
+    assert_eq!(at(style, "hue"), &int(250));
+    assert_eq!(at(style, "hover"), &s("#222"));
+    assert!(style.get("_bg").is_none(), "별칭은 결과에 나오지 않는다");
+}
+
+#[test]
+fn 참조된_문서_안의_절대_참조는_그_문서를_기준으로_한다() {
+    let docs = labeled("--- a\nbase: 10\ndouble: (calc @base * 2)\n--- b\nbase: 1\nx: @@a.double");
+    assert_eq!(at(&docs[1].1, "x"), &float(20.0));
+}
+
+#[test]
+fn 리스트_문서도_레이블로_참조한다() {
+    let docs =
+        labeled("--- items\n- \"a\"\n- \"b\"\n--- use\nsecond: @@items.1\ncount: (len @@items)");
+    assert_eq!(at(&docs[1].1, "second"), &s("b"));
+    assert_eq!(at(&docs[1].1, "count"), &int(2));
+}
+
+#[test]
+fn 문서_사이_순환은_경로와_함께_오류다() {
+    let e = eval("--- a\nx: @@b.y\n--- b\ny: @@a.x").unwrap_err();
+    assert!(e.message.contains("순환"), "{e}");
+    let chain = e.chain.join(" → ");
+    assert!(chain.contains("a.x") && chain.contains("b.y"), "{chain}");
+}
+
+#[test]
+fn 없는_레이블과_겹치는_레이블은_오류다() {
+    let e = eval("--- a\nx: 1\n---\ny: @@nope.x").unwrap_err();
+    assert!(
+        e.message.contains("'nope'") && e.message.contains("a"),
+        "{e}"
+    );
+    let e = eval("--- a\nx: 1\n--- a\ny: 2").unwrap_err();
+    assert!(e.message.contains("이미 있습니다"), "{e}");
+    assert_eq!(e.line, 3);
+}
+
+#[test]
+fn 레이블_뒤에는_주석만_올_수_있다() {
+    assert!(eval("--- a # 토큰\nx: 1").is_ok());
+    assert!(eval("--- a b\nx: 1").is_err());
 }

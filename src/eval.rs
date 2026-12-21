@@ -4,7 +4,7 @@
 //! - 계산 중인 값을 다시 요청하면 순환 참조 오류.
 //! - 직접 쓴 키가 항상 펼친(`...`) 키보다 우선한다. 펼친 것끼리는 뒤가 우선.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -50,6 +50,8 @@ enum Dyn<'a> {
 
 struct Obj<'a> {
     entries: &'a [Entry],
+    /// 이 맵이 속한 문서 (절대 참조 `@a` 의 기준)
+    doc: usize,
     env: Env<'a>,
     parent: Option<Rc<Obj<'a>>>,
     path: String,
@@ -128,29 +130,59 @@ pub(crate) const RESERVED: &[&str] = &[
 
 const RANGE_LIMIT: i64 = 1_000_000;
 
-pub(crate) fn eval_doc(ctx: &Context, src: &str, node: &Node) -> R<Value> {
+/// 파일의 문서들을 함께 평가한다. 문서 사이 참조(`@@레이블`)를 위해 평가기 하나를 나눠 쓴다.
+pub(crate) fn eval_docs(
+    ctx: &Context,
+    src: &str,
+    docs: &[Document],
+) -> R<Vec<(Option<String>, Value)>> {
     let ev = Ev {
         src,
         ctx,
-        root: RefCell::new(None),
+        docs: docs
+            .iter()
+            .map(|d| DocSlot {
+                node: &d.body,
+                label: d.label.as_deref(),
+                root: RefCell::new(State::Todo),
+            })
+            .collect(),
+        labels: docs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| d.label.as_deref().map(|l| (l, i)))
+            .collect(),
+        cur_doc: Cell::new(0),
         stack: RefCell::new(Vec::new()),
         objs: RefCell::new(Vec::new()),
     };
-    let v = match &node.kind {
-        NodeKind::Map(entries) => {
-            let root = Val::Map(MapRef::Lazy(ev.new_obj(entries, None, None, String::new())));
-            *ev.root.borrow_mut() = Some(root.clone());
-            root
+    let mut out = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        // `_` 레이블 문서는 결과에 나가지 않고, 다른 문서가 참조할 때만 평가된다
+        if d.label.as_deref().is_some_and(|l| l.starts_with('_')) {
+            continue;
         }
-        _ => ev.eval(node, &None, &None)?,
-    };
-    ev.to_value(&v)
+        let v = ev.doc_root(i, d.body.span)?;
+        out.push((d.label.clone(), ev.to_value(&v)?));
+    }
+    Ok(out)
+}
+
+/// 문서 하나의 평가 상태
+struct DocSlot<'a> {
+    node: &'a Node,
+    label: Option<&'a str>,
+    /// 최상위 값 (맵이면 지연 맵)
+    root: RefCell<State<Val<'a>>>,
 }
 
 struct Ev<'a, 'c> {
     src: &'a str,
     ctx: &'c Context,
-    root: RefCell<Option<Val<'a>>>,
+    docs: Vec<DocSlot<'a>>,
+    labels: HashMap<&'a str, usize>,
+    /// 지금 평가 중인 값이 속한 문서
+    cur_doc: Cell<usize>,
     /// 지금 계산 중인 키 경로들 (순환 참조 표시용)
     stack: RefCell<Vec<String>>,
     /// 만든 맵 전부. 끝나면 캐시를 비워 Rc 순환을 끊는다.
@@ -159,7 +191,9 @@ struct Ev<'a, 'c> {
 
 impl Drop for Ev<'_, '_> {
     fn drop(&mut self) {
-        self.root.borrow_mut().take();
+        for d in &self.docs {
+            *d.root.borrow_mut() = State::Todo;
+        }
         for o in self.objs.borrow().iter() {
             o.vals.borrow_mut().clear();
             o.dyns.borrow_mut().clear();
@@ -204,6 +238,7 @@ impl<'a> Ev<'a, '_> {
         let n = entries.len();
         let o = Rc::new(Obj {
             entries,
+            doc: self.cur_doc.get(),
             env,
             parent,
             path,
@@ -225,8 +260,10 @@ impl<'a> Ev<'a, '_> {
         let Entry::Pair { value, .. } = &o.entries[idx] else {
             unreachable!()
         };
+        let prev = self.cur_doc.replace(o.doc);
         self.stack.borrow_mut().push(join(&o.path, key));
         let v = self.eval(value, &o.env, &Some(o.clone()))?;
+        self.cur_doc.set(prev);
         self.stack.borrow_mut().pop();
         o.vals.borrow_mut()[idx] = State::Done(v.clone());
         Ok(v)
@@ -247,8 +284,10 @@ impl<'a> Ev<'a, '_> {
             State::Todo => {}
         }
         o.dyns.borrow_mut()[idx] = State::Busy;
+        let prev = self.cur_doc.replace(o.doc);
         let cur = Some(o.clone());
         let v = self.eval(node, &o.env, &cur)?;
+        self.cur_doc.set(prev);
         let d = match (&o.entries[idx], v) {
             (Entry::Spread(_), Val::Map(m)) => Dyn::Spread(Some(m)),
             (Entry::Spread(_), Val::None) => Dyn::Spread(None),
@@ -486,14 +525,67 @@ impl<'a> Ev<'a, '_> {
         })
     }
 
+    /// 문서의 최상위 값. 처음 필요할 때 한 번 만든다.
+    fn doc_root(&self, i: usize, span: Span) -> R<Val<'a>> {
+        let slot = &self.docs[i];
+        match &*slot.root.borrow() {
+            State::Done(v) => return Ok(v.clone()),
+            State::Busy => {
+                let name = slot
+                    .label
+                    .map_or_else(|| "(레이블 없는 문서)".to_string(), |l| format!("@@{l}"));
+                return Err(self.cycle(name, span));
+            }
+            State::Todo => {}
+        }
+        *slot.root.borrow_mut() = State::Busy;
+        let prev = self.cur_doc.replace(i);
+        let path = slot.label.unwrap_or("").to_string();
+        let v = match &slot.node.kind {
+            NodeKind::Map(entries) => {
+                Val::Map(MapRef::Lazy(self.new_obj(entries, None, None, path)))
+            }
+            _ => {
+                self.stack.borrow_mut().push(path);
+                let v = self.eval(slot.node, &None, &None)?;
+                self.stack.borrow_mut().pop();
+                v
+            }
+        };
+        self.cur_doc.set(prev);
+        *slot.root.borrow_mut() = State::Done(v.clone());
+        Ok(v)
+    }
+
     fn resolve_ref(&self, r: &Ref, cur: &Option<Rc<Obj<'a>>>, span: Span) -> R<Val<'a>> {
-        let base = match r.up {
-            None => self.root.borrow().clone().ok_or_else(|| {
+        if let Some(label) = &r.doc {
+            let i = *self.labels.get(label.as_str()).ok_or_else(|| {
+                let mut known: Vec<&str> = self.labels.keys().copied().collect();
+                known.sort_unstable();
+                let known = if known.is_empty() {
+                    "없음".to_string()
+                } else {
+                    known.join(", ")
+                };
                 self.err(
                     span,
-                    "문서 최상위가 맵이 아니어서 절대 참조(@이름)를 쓸 수 없습니다",
+                    format!("레이블이 '{label}' 인 문서가 없습니다 (있는 레이블: {known})"),
                 )
-            })?,
+            })?;
+            let root = self.doc_root(i, span)?;
+            return self.walk(root, &r.path, span);
+        }
+        let base = match r.up {
+            None => {
+                let d = cur.as_ref().map_or(self.cur_doc.get(), |o| o.doc);
+                if !matches!(self.docs[d].node.kind, NodeKind::Map(_)) {
+                    return Err(self.err(
+                        span,
+                        "문서 최상위가 맵이 아니어서 절대 참조(@이름)를 쓸 수 없습니다",
+                    ));
+                }
+                self.doc_root(d, span)?
+            }
             Some(up) => {
                 let mut m = cur
                     .clone()
