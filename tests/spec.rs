@@ -1,4 +1,4 @@
-use syml::{eval, eval_one, Context, Value};
+use daun::{eval, eval_one, Context, Value};
 
 fn ok(src: &str) -> Value {
     eval_one(src).unwrap_or_else(|e| panic!("평가 실패:\n{e}\n--- 소스 ---\n{src}"))
@@ -7,7 +7,7 @@ fn at<'a>(v: &'a Value, path: &str) -> &'a Value {
     v.pointer(path)
         .unwrap_or_else(|| panic!("경로 없음: {path} in {v:?}"))
 }
-fn err(src: &str) -> syml::Error {
+fn err(src: &str) -> daun::Error {
     match eval_one(src) {
         Ok(v) => panic!("오류여야 하는데 성공: {v:?}\n--- 소스 ---\n{src}"),
         Err(e) => e,
@@ -309,11 +309,11 @@ fn_neg: (calc (abs -3) + 1)
 
 #[test]
 fn calc_is_sugar_for_prefix() {
-    let a = syml::parse("x: (calc a + b * 2)").unwrap();
-    let b = syml::parse("x: (+ a (* b 2))").unwrap();
+    let a = daun::parse("x: (calc a + b * 2)").unwrap();
+    let b = daun::parse("x: (+ a (* b 2))").unwrap();
     // 위치(span)만 다르고 구조는 같다
-    fn shape(n: &syml::ast::Node) -> String {
-        use syml::ast::NodeKind::*;
+    fn shape(n: &daun::ast::Node) -> String {
+        use daun::ast::NodeKind::*;
         match &n.kind {
             Call { head, args } => format!(
                 "({head} {})",
@@ -324,7 +324,7 @@ fn calc_is_sugar_for_prefix() {
             Map(e) => e
                 .iter()
                 .map(|e| match e {
-                    syml::ast::Entry::Pair { value, .. } => shape(value),
+                    daun::ast::Entry::Pair { value, .. } => shape(value),
                     _ => String::new(),
                 })
                 .collect(),
@@ -483,9 +483,9 @@ fn host_cannot_shadow_builtin() {
 
 #[test]
 fn error_display() {
-    let e = err("a: @b\nb: @a").with_file("x.syml");
+    let e = err("a: @b\nb: @a").with_file("x.daun");
     let shown = e.to_string();
-    assert!(shown.starts_with("x.syml:"), "{shown}");
+    assert!(shown.starts_with("x.daun:"), "{shown}");
     assert!(shown.contains("참조 경로: a → b → a"), "{shown}");
 }
 
@@ -507,7 +507,7 @@ fn deserialize_struct() {
         right: Vec<String>,
         label: Option<String>,
     }
-    let bar: Bar = syml::from_str(
+    let bar: Bar = daun::from_str(
         r#"
 _base: 0.5
 height: 32
@@ -524,7 +524,7 @@ label: null
     assert_eq!(bar.right, ["tray", "clock"]);
     assert_eq!(bar.label, None);
 
-    let e = syml::from_str::<Bar>(
+    let e = daun::from_str::<Bar>(
         "height: (calc 30 + 2)\nopacity: 1\nposition: \"top\"\nright: []\nlabel: null",
     )
     .unwrap_err();
@@ -548,7 +548,7 @@ fn deserialize_single_key_map_enum() {
     struct Doc {
         items: Vec<Layout>,
     }
-    let d: Doc = syml::from_str(
+    let d: Doc = daun::from_str(
         r#"
 items:
   - grid: { cells: [12, 4] }
@@ -570,9 +570,9 @@ items:
         ]
     );
 
-    let e = syml::from_str::<Doc>("items:\n  - grid: {}\n    layer: []").unwrap_err();
+    let e = daun::from_str::<Doc>("items:\n  - grid: {}\n    layer: []").unwrap_err();
     assert!(e.message.contains("키 하나짜리"), "{e}");
-    let e = syml::from_str::<Doc>("items:\n  - tile: {}").unwrap_err();
+    let e = daun::from_str::<Doc>("items:\n  - tile: {}").unwrap_err();
     assert!(e.message.contains("tile"), "{e}");
 }
 
@@ -606,7 +606,7 @@ fn value_is_deserializable() {
         props: Value,
         args: Vec<Value>,
     }
-    let h: Holder = syml::from_str("props: { a: 1, b: [true, null] }\nargs: [\"x\", 2.5]").unwrap();
+    let h: Holder = daun::from_str("props: { a: 1, b: [true, null] }\nargs: [\"x\", 2.5]").unwrap();
     assert_eq!(
         h.props,
         Value::Map(vec![

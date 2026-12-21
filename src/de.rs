@@ -185,7 +185,7 @@ impl<'de> serde::Deserialize<'de> for Value {
         impl<'de> Visitor<'de> for V {
             type Value = Value;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("syml 값")
+                f.write_str("DaUN 값")
             }
             fn visit_unit<E>(self) -> Result<Value, E> {
                 Ok(Value::Null)

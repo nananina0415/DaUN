@@ -46,7 +46,7 @@ impl Context {
         let name = name.into();
         assert!(
             !eval::RESERVED.contains(&name.as_str()),
-            "'{name}' 은 syml 내장 이름이라 등록할 수 없습니다"
+            "'{name}' 은 DaUN 내장 이름이라 등록할 수 없습니다"
         );
         self.functions.insert(name, Box::new(f));
         self

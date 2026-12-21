@@ -1,12 +1,12 @@
 [package]
-name = "syml"
+name = "daun"
 version = "0.1.0"
 edition = "2021"
-description = "syml: YAML-shaped data with S-expression formulas, references and placeholders"
+description = "DaUN (Declarative and Universal Notation): a declarative, deterministic notation for data, with references and expressions for writing repetition concisely"
 license = "Apache-2.0"
-repository = "https://github.com/nananina0415/syml"
+repository = "https://github.com/nananina0415/DaUN"
 readme = "README.md"
-keywords = ["config", "configuration", "s-expression", "language"]
+keywords = ["notation", "configuration", "declarative", "s-expression", "serde"]
 categories = ["config", "parser-implementations"]
 publish = false
 

@@ -1,8 +1,11 @@
-# SYML
+# DaUN
 
-YAML 모양의 데이터에 S-expression 식을 더한 작은 선언형 설정 언어, 그리고 그 Rust 파서·평가기.
+**DaUN** (Declarative and Universal Notation)은 데이터를 선언적으로 적는 범용 표기법, 그리고 그 Rust 파서·평가기다.
 
-```syml
+- 들여쓰기 블록과 괄호로 맵·리스트를 적고, 반복되는 나열은 참조와 식으로 줄여 적는다. 식은 절차가 아니라 값을 정하는 표기이고, 같은 입력이면 결과는 항상 같다.
+- 결과가 무엇을 뜻하는지는 그것을 읽는 애플리케이션이 정한다. 설정, 스키마와 타입, 쿼리, 표 형태의 데이터, 게임 모딩 데이터처럼 여러 종류의 데이터를 같은 표기로 적을 수 있다.
+
+```daun
 _base: { hp: 100, speed: 1.0 }
 
 units:
@@ -70,15 +73,15 @@ YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML
 
 ```toml
 [dependencies]
-syml = { git = "https://github.com/nananina0415/syml" }
+daun = { git = "https://github.com/nananina0415/DaUN" }
 ```
 
 값으로 평가:
 
 ```rust
-use syml::Value;
+use daun::Value;
 
-let v = syml::eval_one(r#"
+let v = daun::eval_one(r#"
 base: { hp: 100 }
 goblin: { ...@base, hp: (int @base.hp * 0.8) }
 "#).unwrap();
@@ -89,7 +92,7 @@ assert_eq!(v.pointer("goblin.hp"), Some(&Value::Int(80)));
 플레이스홀더와 호스트 함수:
 
 ```rust
-use syml::{Context, Value};
+use daun::{Context, Value};
 
 let mut ctx = Context::new();
 ctx.set_param("difficulty", 1.5)
@@ -112,7 +115,7 @@ enum Position { Top, Bottom }
 #[derive(serde::Deserialize)]
 struct Bar { height: u32, opacity: f32, position: Position }
 
-let bar: Bar = syml::from_str(r#"
+let bar: Bar = daun::from_str(r#"
 _base: 0.5
 height: 32
 opacity: (calc @_base + 0.1)
@@ -138,7 +141,7 @@ assert_eq!(bar.height, 32);
 오류는 위치와 참조 경로를 함께 보여 준다:
 
 ```text
-theme.syml:3:5: 순환 참조입니다
+theme.daun:3:5: 순환 참조입니다
   참조 경로: a → b → a
 ```
 
@@ -149,7 +152,7 @@ theme.syml:3:5: 순환 참조입니다
 v0. 문법과 API 가 바뀔 수 있다. 오류 메시지는 한국어다.
 사용자 정의 함수, `import`, 문서 사이 참조는 아직 없다.
 
-예시: [`examples/units.syml`](examples/units.syml) (게임 데이터), [`examples/theme.syml`](examples/theme.syml) (UI 테마)
+예시: [`examples/units.daun`](examples/units.daun) (게임 데이터), [`examples/theme.daun`](examples/theme.daun) (UI 테마)
 
 ## 라이선스
 

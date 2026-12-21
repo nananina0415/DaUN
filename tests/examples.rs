@@ -1,6 +1,6 @@
-//! examples/*.syml 이 실제로 평가되는지 확인한다.
+//! examples/*.daun 이 실제로 평가되는지 확인한다.
 
-use syml::{Context, Value};
+use daun::{Context, Value};
 
 fn path(name: &str) -> String {
     format!("{}/examples/{name}", env!("CARGO_MANIFEST_DIR"))
@@ -11,7 +11,7 @@ fn units_example() {
     let mut ctx = Context::new();
     ctx.set_param("difficulty", 1.5).set_param("hardcore", true);
     let docs = ctx
-        .eval_file(path("units.syml"))
+        .eval_file(path("units.daun"))
         .unwrap_or_else(|e| panic!("{e}"));
     let v = &docs[0];
     assert_eq!(v.get("_mult"), None);
@@ -27,7 +27,7 @@ fn units_example() {
     assert_eq!(v.pointer("loot.2.gold"), Some(&Value::Int(180)));
 
     // 플레이스홀더 없이: 기본값 사용, hardcore 키 없음
-    let v = &Context::new().eval_file(path("units.syml")).unwrap()[0];
+    let v = &Context::new().eval_file(path("units.daun")).unwrap()[0];
     assert_eq!(v.pointer("units.goblin.hp"), Some(&Value::Int(80)));
     assert_eq!(v.pointer("units.orc.regen"), None);
 }
@@ -57,7 +57,7 @@ fn theme_example() {
         _ => Err("(mix 색 색 비율)".into()),
     });
     let docs = ctx
-        .eval_file(path("theme.syml"))
+        .eval_file(path("theme.daun"))
         .unwrap_or_else(|e| panic!("{e}"));
     let v = &docs[0];
     let primary = v.pointer("palette.primary").unwrap();
@@ -78,7 +78,7 @@ fn theme_example() {
 fn readme_example() {
     let readme =
         std::fs::read_to_string(format!("{}/README.md", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let start = readme.find("```syml\n").unwrap() + "```syml\n".len();
+    let start = readme.find("```daun\n").unwrap() + "```daun\n".len();
     let src = &readme[start..start + readme[start..].find("```").unwrap()];
     let mut ctx = Context::new();
     ctx.set_param("difficulty", 1.5)
