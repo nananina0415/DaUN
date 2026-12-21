@@ -1,0 +1,24 @@
+# 게임 모드 예시. 호스트가 $difficulty, $hardcore 를 넣어 준다.
+
+_mult: (default $difficulty 1.0)
+_unit_base: { hp: 100, speed: 1.0, armor: 0 }
+
+units:
+  goblin:
+    ...@_unit_base
+    hp: (int @_unit_base.hp * 0.8 * @_mult)       # 계산은 실수, int 로 버림
+    speed: 1.2
+  orc:
+    ...@_unit_base
+    hp: (round (calc 150 * @_mult))
+    armor: 3
+    ...(when (bool (default $hardcore false)) { regen: 2 })
+  boss:
+    ...@_unit_base
+    hp: (int 1200 * @_mult)
+    _phase: (if (bool @.hp > 1000) "late" "early")
+    title: (fmt "Boss ({})" @._phase)
+
+# 유닛마다 보상: 체력 10 당 금화 1 (정수 나눗셈)
+loot: (for id in (keys @units)
+        { unit: id, gold: (div (get @units id "hp") 10) })

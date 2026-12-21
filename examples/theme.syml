@@ -1,0 +1,37 @@
+# tabshell 테마 예시. oklch, tone, mix 는 tabshell 이 등록하는 호스트 함수.
+# (tabshell/examples/theme.toml 과 같은 의도를 syml 로 쓴 것)
+
+meta: { name: "violet-night", mode: "dark" }
+
+seeds:
+  primary: (oklch 0.62 0.19 285)
+  secondary: (oklch 0.70 0.14 200)
+  neutral: (oklch 0.62 0.015 285)
+
+# 씨앗 → 12단계 팔레트. 씨앗만 바꾸면 전부 다시 계산된다.
+palette:
+  primary: (for s in (range 1 13) (tone @seeds.primary s @meta.mode))
+  neutral: (for s in (range 1 13) (tone @seeds.neutral s @meta.mode))
+
+color:
+  bg_app: @palette.neutral.0
+  text: @palette.neutral.11
+  text_muted: @palette.neutral.10
+  accent: @palette.primary.8
+  accent_hover: (mix @.accent "white" 0.08)
+
+state: { hover: 0.08, pressed: 0.12, disabled: 0.38 }
+
+taskbar:
+  height: 32
+  position: "top"
+  tab:
+    radius: 8
+    text_color: @color.text
+    text_shadow: { x: 0, y: 1, blur: 2, color: "black", opacity: 0.6 }
+    bg:
+      default: { color: @color.text, opacity: 0.0 }
+      hover: { color: @color.text, opacity: @state.hover }
+      active: { color: @color.text, opacity: (calc @state.hover + 0.10) }
+  left: ["tabs", "new-tab"]
+  right: ["tray", "network", "volume", "battery", "notifications", "clock"]

@@ -1,0 +1,17 @@
+[package]
+name = "syml"
+version = "0.1.0"
+edition = "2021"
+description = "syml: YAML-shaped data with S-expression formulas, references and placeholders"
+publish = false
+
+[features]
+default = ["serde"]
+# Value -> 사용자 구조체 변환 (serde::Deserialize), Value 직렬화
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", optional = true }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
