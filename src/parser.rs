@@ -41,16 +41,50 @@ pub(crate) struct Parser<'s> {
     pos: usize,
     /// 이미 나온 문서 레이블
     labels: HashSet<String>,
+    /// 위치에 붙일 파일 번호
+    file: usize,
+    /// 패치 파일: 키 앞 표시(`+ = !`)와 `self` 를 쓸 수 있다
+    patch: bool,
 }
 
 impl<'s> Parser<'s> {
     pub(crate) fn new(src: &'s str) -> Self {
+        Parser::with_file(src, 0)
+    }
+
+    pub(crate) fn with_file(src: &'s str, file: usize) -> Self {
         Parser {
             src,
             b: src.as_bytes(),
             pos: 0,
             labels: HashSet::new(),
+            file,
+            patch: false,
         }
+    }
+
+    /// 패치 파일 파서
+    pub(crate) fn patch(src: &'s str, file: usize) -> Self {
+        Parser {
+            patch: true,
+            ..Parser::with_file(src, file)
+        }
+    }
+
+    /// 패치 파일에서 키 앞 표시가 있으면 그 종류 (읽지 않음)
+    fn peek_mark(&self) -> Option<Mark> {
+        if !self.patch {
+            return None;
+        }
+        let mark = match self.peek()? {
+            b'+' => Mark::Add,
+            b'=' => Mark::Replace,
+            b'!' => Mark::Delete,
+            _ => return None,
+        };
+        self.peek_n(1)
+            .is_some_and(|c| is_ident_start(c) || c == b'"')
+            .then_some(mark)
     }
 
     // ── 기본 도구 ──────────────────────────────────────────────
@@ -71,7 +105,11 @@ impl<'s> Parser<'s> {
         self.b[self.pos..].starts_with(s.as_bytes())
     }
     fn span_from(&self, start: usize) -> Span {
-        Span::new(start, self.pos)
+        Span {
+            start,
+            end: self.pos,
+            file: self.file,
+        }
     }
     fn expect(&mut self, c: u8, what: &str) -> R<()> {
         if self.peek() == Some(c) {
@@ -273,6 +311,10 @@ impl<'s> Parser<'s> {
             return true;
         }
         let save = self.pos;
+        let mark = self.peek_mark();
+        if mark.is_some() {
+            self.pos += 1;
+        }
         let ok = match self.peek() {
             Some(c) if is_ident_start(c) => {
                 self.ident();
@@ -284,6 +326,12 @@ impl<'s> Parser<'s> {
         };
         let result = ok && {
             self.skip_spaces();
+            // `!키` 는 값이 없다
+            if mark == Some(Mark::Delete) {
+                let blank = self.rest_blank();
+                self.pos = save;
+                return blank;
+            }
             self.peek() == Some(b':')
                 && matches!(
                     self.peek_n(1),
@@ -323,6 +371,17 @@ impl<'s> Parser<'s> {
                 self.end_line()?;
                 self.skip_blank_lines();
                 entries.push(Entry::Spread(v));
+            } else if self.peek_mark().is_some() {
+                entries.push(self.mark_entry(Some(indent), &mut seen)?);
+            } else if self.at_let_key() {
+                let start = self.pos;
+                let key = self.key()?;
+                self.check_dup(&key, &mut seen)?;
+                let span = self.span_from(start);
+                self.skip_spaces();
+                self.expect(b':', "':' 가 와야 합니다")?;
+                let value = self.after_colon(indent, &key)?;
+                entries.push(Entry::Let { span, value });
             } else {
                 let key = self.key()?;
                 self.check_dup(&key, &mut seen)?;
@@ -340,7 +399,7 @@ impl<'s> Parser<'s> {
         }
         Ok(Node {
             kind: NodeKind::Map(entries),
-            span: Span::new(start, self.pos),
+            span: self.span_from(start),
         })
     }
 
@@ -420,7 +479,53 @@ impl<'s> Parser<'s> {
         }
         Ok(Node {
             kind: NodeKind::List(items),
-            span: Span::new(start, self.pos),
+            span: self.span_from(start),
+        })
+    }
+
+    /// 패치 파일에서 따옴표 없는 `let` 키 (패치 지역 변수 블록)
+    fn at_let_key(&self) -> bool {
+        self.patch && self.peek_word() == "let"
+    }
+
+    /// 패치의 표시 붙은 키. `indent` 가 있으면 블록 맵, 없으면 `{ }` 안.
+    fn mark_entry(&mut self, indent: Option<usize>, seen: &mut HashSet<String>) -> R<Entry> {
+        let start = self.pos;
+        let mark = self.peek_mark().expect("표시를 확인한 뒤 부른다");
+        self.pos += 1;
+        let key = self.key()?;
+        let Key::Name(name, _) = &key else {
+            unreachable!("peek_mark 는 이름이나 따옴표 키 앞에서만 표시로 본다")
+        };
+        let name = name.clone();
+        self.check_dup(&key, seen)?;
+        let span = self.span_from(start);
+        let value = if mark == Mark::Delete {
+            if indent.is_some() {
+                self.end_line()?;
+                self.skip_blank_lines();
+            }
+            None
+        } else {
+            match indent {
+                Some(indent) => {
+                    self.skip_spaces();
+                    self.expect(b':', "':' 가 와야 합니다")?;
+                    Some(self.after_colon(indent, &key)?)
+                }
+                None => {
+                    self.skip_ws_flow();
+                    self.expect(b':', "':' 가 와야 합니다")?;
+                    self.skip_ws_flow();
+                    Some(self.value()?)
+                }
+            }
+        };
+        Ok(Entry::Mark {
+            mark,
+            key: name,
+            span,
+            value,
         })
     }
 
@@ -482,6 +587,11 @@ impl<'s> Parser<'s> {
                     "true" => NodeKind::Bool(true),
                     "false" => NodeKind::Bool(false),
                     "null" => NodeKind::Null,
+                    "self" if !self.patch => {
+                        return Err(
+                            self.err(start, "self 는 패치 파일에서만 쓸 수 있습니다 (덮기 전 값)")
+                        )
+                    }
                     _ => NodeKind::Var {
                         name: w.to_string(),
                         path: self.path_tail()?,
@@ -708,6 +818,20 @@ impl<'s> Parser<'s> {
                     self.pos += 3;
                     entries.push(Entry::Spread(self.value()?));
                 }
+                _ if self.peek_mark().is_some() => {
+                    entries.push(self.mark_entry(None, &mut seen)?);
+                }
+                _ if self.at_let_key() => {
+                    let start = self.pos;
+                    let key = self.key()?;
+                    self.check_dup(&key, &mut seen)?;
+                    let span = self.span_from(start);
+                    self.skip_ws_flow();
+                    self.expect(b':', "':' 가 와야 합니다")?;
+                    self.skip_ws_flow();
+                    let value = self.value()?;
+                    entries.push(Entry::Let { span, value });
+                }
                 _ => {
                     let key = self.key()?;
                     self.check_dup(&key, &mut seen)?;
@@ -766,6 +890,23 @@ impl<'s> Parser<'s> {
         let start = self.pos;
         self.pos += 1; // '('
         self.skip_ws_flow();
+        // 참조가 가리키는 함수 호출: (@_f a b)
+        if self.peek() == Some(b'@') {
+            let fstart = self.pos;
+            let r = self.reference()?;
+            let func = Node {
+                kind: NodeKind::Ref(r),
+                span: self.span_from(fstart),
+            };
+            let args = self.call_args(start)?;
+            return Ok(Node {
+                kind: NodeKind::Apply {
+                    func: Box::new(func),
+                    args,
+                },
+                span: self.span_from(start),
+            });
+        }
         let head: String = match self.peek() {
             Some(c) if is_ident_start(c) => self.ident().to_string(),
             _ => match self.op_symbol() {
@@ -799,6 +940,15 @@ impl<'s> Parser<'s> {
                 }
             });
         }
+        let args = self.call_args(start)?;
+        Ok(Node {
+            kind: NodeKind::Call { head, args },
+            span: self.span_from(start),
+        })
+    }
+
+    /// 닫는 `)` 까지의 인자들
+    fn call_args(&mut self, start: usize) -> R<Vec<Node>> {
         let mut args = Vec::new();
         loop {
             self.skip_ws_flow();
@@ -806,15 +956,11 @@ impl<'s> Parser<'s> {
                 None => return Err(self.err(start, "닫는 ) 가 없습니다")),
                 Some(b')') => {
                     self.pos += 1;
-                    break;
+                    return Ok(args);
                 }
                 _ => args.push(self.value()?),
             }
         }
-        Ok(Node {
-            kind: NodeKind::Call { head, args },
-            span: self.span_from(start),
-        })
     }
 
     fn peek_infix_op(&self) -> Option<(&'static str, usize)> {
@@ -877,7 +1023,11 @@ impl<'s> Parser<'s> {
             }
             self.pos += len;
             let rhs = self.infix(r)?;
-            let span = Span::new(lhs.span.start, rhs.span.end);
+            let span = Span {
+                start: lhs.span.start,
+                end: rhs.span.end,
+                file: self.file,
+            };
             lhs = Self::call(op, vec![lhs, rhs], span);
         }
         Ok(lhs)
@@ -890,6 +1040,17 @@ impl<'s> Parser<'s> {
         self.pos += 1;
         self.skip_ws_flow();
         let is_call = match self.peek() {
+            // (@_f a) 는 호출, (@a + 1) 은 묶음
+            Some(b'@') => {
+                let _ = self.reference();
+                self.skip_ws_flow();
+                match self.peek() {
+                    None | Some(b')' | b'+' | b'*' | b'/' | b'=' | b'!' | b'<' | b'>') => false,
+                    Some(b'-') => self.peek_n(1).is_some_and(|c| c.is_ascii_digit()),
+                    Some(c) if is_ident_start(c) => !matches!(self.peek_word(), "and" | "or"),
+                    _ => true,
+                }
+            }
             Some(c) if is_ident_start(c) => {
                 let w = self.ident();
                 if matches!(w, "and" | "or" | "not") {

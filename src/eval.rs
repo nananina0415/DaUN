@@ -3,9 +3,12 @@
 //! - 맵은 지연 평가한다: 키 값은 처음 필요할 때 한 번 계산하고 저장한다 (키 순서 무관).
 //! - 계산 중인 값을 다시 요청하면 순환 참조 오류.
 //! - 직접 쓴 키가 항상 펼친(`...`) 키보다 우선한다. 펼친 것끼리는 뒤가 우선.
+//! - 함수는 정의한 자리의 이름·맵·문서를 기억한다. 같은 함수가 호출 중에 다시 불리면(재귀) 오류.
+//! - 여러 파일(원본, 패치, 임포트)을 함께 평가한다. 위치(Span)의 파일 번호로 오류 위치를 찾는다.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 use crate::ast::*;
@@ -26,6 +29,29 @@ enum Val<'a> {
     Map(MapRef<'a>),
     /// `(when 거짓 …)` 의 결과. 맵 값이면 키가, 리스트 항목이면 항목이 빠진다.
     None,
+    /// `(fn [인자…] 본문)`. 결과 값으로는 내보낼 수 없다.
+    Fn(Rc<Closure<'a>>),
+}
+
+/// 사용자 함수: 정의한 자리의 환경을 기억한다.
+struct Closure<'a> {
+    /// 오류 표시용 이름 (정의한 키 경로)
+    name: String,
+    params: Vec<&'a str>,
+    body: &'a Node,
+    /// `(fn …)` 을 쓴 자리
+    span: Span,
+    env: Env<'a>,
+    cur: Option<Rc<Obj<'a>>>,
+    doc: usize,
+}
+
+/// 지금 호출 중인 함수들 (재귀 확인용). 안쪽 호출이 앞.
+type Calls = Option<Rc<Frame>>;
+struct Frame {
+    body: *const Node,
+    name: String,
+    next: Calls,
 }
 
 #[derive(Clone)]
@@ -55,7 +81,11 @@ struct Obj<'a> {
     env: Env<'a>,
     parent: Option<Rc<Obj<'a>>>,
     path: String,
+    /// 이 맵을 만들 때 호출 중이던 함수들. 값을 나중에 계산해도 같은 호출 안으로 본다.
+    calls: Calls,
     literal: HashMap<&'a str, usize>,
+    /// 패치로 지운, 펼친 맵·계산된 키에서 온 키 → 지운 자리
+    hidden: HashMap<&'a str, Span>,
     vals: RefCell<Vec<State<Val<'a>>>>,
     dyns: RefCell<Vec<State<Dyn<'a>>>>,
 }
@@ -104,6 +134,18 @@ fn tname(v: &Val) -> &'static str {
         Val::List(_) => "list",
         Val::Map(_) => "map",
         Val::None => "none",
+        Val::Fn(_) => "fn",
+    }
+}
+
+/// 패치 오류에 쓰는 모양 이름
+fn shape_name(v: &Val) -> &'static str {
+    match v {
+        Val::Map(_) => "맵",
+        Val::List(_) => "리스트",
+        Val::Fn(_) => "함수",
+        Val::None => "none",
+        _ => "값",
     }
 }
 
@@ -125,39 +167,59 @@ fn from_value<'a>(v: &Value) -> Val<'a> {
 pub(crate) const RESERVED: &[&str] = &[
     "let", "if", "when", "for", "default", "and", "or", "calc", "int", "float", "bool", "str", "+",
     "-", "*", "/", "==", "!=", "<", "<=", ">", ">=", "not", "div", "mod", "floor", "ceil", "round",
-    "min", "max", "abs", "len", "range", "keys", "get", "concat", "merge", "fmt",
+    "min", "max", "abs", "len", "range", "keys", "get", "concat", "merge", "fmt", "fn", "import",
+    "self",
 ];
 
 const RANGE_LIMIT: i64 = 1_000_000;
 
-/// 파일의 문서들을 함께 평가한다. 문서 사이 참조(`@@레이블`)를 위해 평가기 하나를 나눠 쓴다.
-pub(crate) fn eval_docs(
+/// 평가 단위의 파일 하나. 패치 파일은 원본에 합쳐졌으므로 문서가 없다.
+pub(crate) struct File<'a> {
+    pub name: Option<&'a str>,
+    pub src: &'a str,
+    pub docs: &'a [Document],
+}
+
+/// 파일들을 함께 평가하고 첫 파일(원본)의 문서들을 돌려준다.
+/// `edges`: (임포트하는 파일 번호, 쓴 경로) → 임포트한 파일 번호.
+pub(crate) fn eval_files<'a>(
     ctx: &Context,
-    src: &str,
-    docs: &[Document],
+    files: &[File<'a>],
+    edges: &'a HashMap<(usize, String), usize>,
 ) -> R<Vec<(Option<String>, Value)>> {
-    let ev = Ev {
-        src,
-        ctx,
-        docs: docs
-            .iter()
-            .map(|d| DocSlot {
+    let mut docs = Vec::new();
+    let mut file_docs = Vec::new();
+    let mut labels = HashMap::new();
+    for (f, file) in files.iter().enumerate() {
+        let first = docs.len();
+        for d in file.docs {
+            if let Some(l) = d.label.as_deref() {
+                labels.insert((f, l), docs.len());
+            }
+            docs.push(DocSlot {
                 node: &d.body,
                 label: d.label.as_deref(),
+                file: f,
                 root: RefCell::new(State::Todo),
-            })
-            .collect(),
-        labels: docs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| d.label.as_deref().map(|l| (l, i)))
-            .collect(),
+            });
+        }
+        file_docs.push(first..docs.len());
+    }
+    let ev = Ev {
+        files: files.iter().map(|f| (f.name, f.src)).collect(),
+        ctx,
+        docs,
+        file_docs,
+        labels,
+        edges,
         cur_doc: Cell::new(0),
+        calls: RefCell::new(None),
         stack: RefCell::new(Vec::new()),
         objs: RefCell::new(Vec::new()),
     };
     let mut out = Vec::new();
-    for (i, d) in docs.iter().enumerate() {
+    for i in ev.file_docs[0].clone() {
+        let d = &files[0].docs[i];
         // `_` 레이블 문서는 결과에 나가지 않고, 다른 문서가 참조할 때만 평가된다
         if d.label.as_deref().is_some_and(|l| l.starts_with('_')) {
             continue;
@@ -172,17 +234,26 @@ pub(crate) fn eval_docs(
 struct DocSlot<'a> {
     node: &'a Node,
     label: Option<&'a str>,
+    file: usize,
     /// 최상위 값 (맵이면 지연 맵)
     root: RefCell<State<Val<'a>>>,
 }
 
 struct Ev<'a, 'c> {
-    src: &'a str,
+    /// 파일 번호 → (이름, 원문)
+    files: Vec<(Option<&'a str>, &'a str)>,
     ctx: &'c Context,
+    /// 모든 파일의 문서
     docs: Vec<DocSlot<'a>>,
-    labels: HashMap<&'a str, usize>,
+    /// 파일 번호 → 그 파일의 문서 번호들
+    file_docs: Vec<Range<usize>>,
+    /// (파일 번호, 레이블) → 문서 번호
+    labels: HashMap<(usize, &'a str), usize>,
+    edges: &'a HashMap<(usize, String), usize>,
     /// 지금 평가 중인 값이 속한 문서
     cur_doc: Cell<usize>,
+    /// 지금 호출 중인 함수들
+    calls: RefCell<Calls>,
     /// 지금 계산 중인 키 경로들 (순환 참조 표시용)
     stack: RefCell<Vec<String>>,
     /// 만든 맵 전부. 끝나면 캐시를 비워 Rc 순환을 끊는다.
@@ -203,7 +274,16 @@ impl Drop for Ev<'_, '_> {
 
 impl<'a> Ev<'a, '_> {
     fn err(&self, span: Span, msg: impl Into<String>) -> Error {
-        Error::at(self.src, span.start, msg)
+        let (name, src) = self.files[span.file];
+        let e = Error::at(src, span.start, msg);
+        match name {
+            Some(n) => e.with_file(n),
+            None => e,
+        }
+    }
+
+    fn file_name(&self, file: usize) -> &str {
+        self.files[file].0.unwrap_or("(원본)")
     }
 
     fn cycle(&self, path: String, span: Span) -> Error {
@@ -226,13 +306,19 @@ impl<'a> Ev<'a, '_> {
         path: String,
     ) -> Rc<Obj<'a>> {
         let mut literal = HashMap::new();
+        let mut hidden = HashMap::new();
         for (i, e) in entries.iter().enumerate() {
-            if let Entry::Pair {
-                key: Key::Name(k, _),
-                ..
-            } = e
-            {
-                literal.insert(k.as_str(), i);
+            match e {
+                Entry::Pair {
+                    key: Key::Name(k, _),
+                    ..
+                } => {
+                    literal.insert(k.as_str(), i);
+                }
+                Entry::Hidden { key, span } => {
+                    hidden.insert(key.as_str(), *span);
+                }
+                _ => {}
             }
         }
         let n = entries.len();
@@ -242,7 +328,9 @@ impl<'a> Ev<'a, '_> {
             env,
             parent,
             path,
+            calls: self.calls.borrow().clone(),
             literal,
+            hidden,
             vals: RefCell::new((0..n).map(|_| State::Todo).collect()),
             dyns: RefCell::new((0..n).map(|_| State::Todo).collect()),
         });
@@ -261,9 +349,11 @@ impl<'a> Ev<'a, '_> {
             unreachable!()
         };
         let prev = self.cur_doc.replace(o.doc);
+        let prev_calls = self.calls.replace(o.calls.clone());
         self.stack.borrow_mut().push(join(&o.path, key));
         let v = self.eval(value, &o.env, &Some(o.clone()))?;
         self.cur_doc.set(prev);
+        *self.calls.borrow_mut() = prev_calls;
         self.stack.borrow_mut().pop();
         o.vals.borrow_mut()[idx] = State::Done(v.clone());
         Ok(v)
@@ -276,7 +366,7 @@ impl<'a> Ev<'a, '_> {
                 key: Key::Computed(n),
                 ..
             } => n,
-            Entry::Pair { .. } => unreachable!(),
+            _ => unreachable!("펼치기와 계산된 키만 따로 계산한다"),
         };
         match &o.dyns.borrow()[idx] {
             State::Done(d) => return Ok(d.clone()),
@@ -285,9 +375,11 @@ impl<'a> Ev<'a, '_> {
         }
         o.dyns.borrow_mut()[idx] = State::Busy;
         let prev = self.cur_doc.replace(o.doc);
+        let prev_calls = self.calls.replace(o.calls.clone());
         let cur = Some(o.clone());
         let v = self.eval(node, &o.env, &cur)?;
         self.cur_doc.set(prev);
+        *self.calls.borrow_mut() = prev_calls;
         let d = match (&o.entries[idx], v) {
             (Entry::Spread(_), Val::Map(m)) => Dyn::Spread(Some(m)),
             (Entry::Spread(_), Val::None) => Dyn::Spread(None),
@@ -319,6 +411,24 @@ impl<'a> Ev<'a, '_> {
         if let Some(&i) = o.literal.get(key) {
             return self.obj_val(o, i, key, span).map(Some);
         }
+        if let Some(&at) = o.hidden.get(key) {
+            self.check_hidden(o, key, at)?;
+            return Ok(None);
+        }
+        self.obj_get_dyn(o, key, span)
+    }
+
+    /// 지운 키가 펼친 맵·계산된 키에 정말 있었는지
+    fn check_hidden(&self, o: &Rc<Obj<'a>>, key: &str, at: Span) -> R<()> {
+        if self.obj_get_dyn(o, key, at)?.is_none() {
+            let path = join(&o.path, key);
+            return Err(self.missing(o, &path, at)?);
+        }
+        Ok(())
+    }
+
+    /// 직접 쓴 키를 빼고 펼친 맵·계산된 키에서만 찾는다.
+    fn obj_get_dyn(&self, o: &Rc<Obj<'a>>, key: &str, span: Span) -> R<Option<Val<'a>>> {
         for i in (0..o.entries.len()).rev() {
             match &o.entries[i] {
                 Entry::Spread(_) => {
@@ -338,13 +448,23 @@ impl<'a> Ev<'a, '_> {
                         }
                     }
                 }
-                Entry::Pair { .. } => {}
+                _ => {}
             }
         }
         Ok(None)
     }
 
     fn obj_keys(&self, o: &Rc<Obj<'a>>) -> R<Vec<String>> {
+        let mut out = self.obj_keys_raw(o)?;
+        for (&k, &at) in &o.hidden {
+            self.check_hidden(o, k, at)?;
+            out.retain(|x| x != k);
+        }
+        Ok(out)
+    }
+
+    /// 패치로 지운 키를 빼기 전의 키 목록
+    fn obj_keys_raw(&self, o: &Rc<Obj<'a>>) -> R<Vec<String>> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut push = |k: String, out: &mut Vec<String>| {
@@ -373,6 +493,7 @@ impl<'a> Ev<'a, '_> {
                         }
                     }
                 }
+                Entry::Mark { .. } | Entry::Let { .. } | Entry::Hidden { .. } => {}
             }
         }
         Ok(out)
@@ -414,8 +535,21 @@ impl<'a> Ev<'a, '_> {
             Val::Int(i) => Value::Int(*i),
             Val::Float(f) => Value::Float(*f),
             Val::Str(s) => Value::Str(s.to_string()),
+            Val::Fn(f) => return Err(self.fn_out(f, "")),
             Val::List(_) | Val::Map(_) => self.to_value_at(v, &mut Vec::new(), &mut Vec::new())?,
         })
+    }
+
+    fn fn_out(&self, f: &Closure<'a>, path: &str) -> Error {
+        let at = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}: ")
+        };
+        self.err(
+            f.span,
+            format!("{at}함수는 결과 값으로 쓸 수 없습니다. 비공개(_) 키에 두고 (@이름 인자…) 로 호출하세요"),
+        )
     }
 
     /// 값이 자기 자신을 담고 있으면(`a: @b`, `b: { c: @a }`) 끝없이 펼쳐지므로 오류로 막는다.
@@ -464,6 +598,7 @@ impl<'a> Ev<'a, '_> {
                 }
                 Value::Map(out)
             }
+            Val::Fn(f) => return Err(self.fn_out(f, &path.join("."))),
             other => self.to_value(other)?,
         })
     }
@@ -514,6 +649,12 @@ impl<'a> Ev<'a, '_> {
             },
             NodeKind::Var { name, path } => {
                 let v = lookup(env, name).ok_or_else(|| {
+                    if name == "self" {
+                        return self.err(
+                            node.span,
+                            "self(덮기 전 값)는 원본에 있던 키의 패치 값에서만 쓸 수 있습니다",
+                        );
+                    }
                     self.err(
                         node.span,
                         format!("알 수 없는 이름 '{name}' 입니다. 문자열이면 따옴표로 감싸세요: \"{name}\""),
@@ -522,6 +663,23 @@ impl<'a> Ev<'a, '_> {
                 self.walk(v, path, node.span)?
             }
             NodeKind::Call { head, args } => self.call(head, args, env, cur, node.span)?,
+            NodeKind::Apply { func, args } => {
+                let f = match self.eval(func, env, cur)? {
+                    Val::Fn(f) => f,
+                    other => {
+                        return Err(self.err(
+                            func.span,
+                            format!("함수가 아닌 값은 호출할 수 없습니다 (받은 값: {})", tname(&other)),
+                        ))
+                    }
+                };
+                let vals = args
+                    .iter()
+                    .map(|a| self.eval(a, env, cur))
+                    .collect::<R<Vec<_>>>()?;
+                self.apply(&f, vals, node.span)?
+            }
+            NodeKind::Patched(p) => self.patched(p, env, cur)?,
         })
     }
 
@@ -540,6 +698,8 @@ impl<'a> Ev<'a, '_> {
         }
         *slot.root.borrow_mut() = State::Busy;
         let prev = self.cur_doc.replace(i);
+        // 문서는 누가 먼저 참조하든 한 번만 계산하므로 호출 중인 함수와 무관하다
+        let prev_calls = self.calls.replace(None);
         let path = slot.label.unwrap_or("").to_string();
         let v = match &slot.node.kind {
             NodeKind::Map(entries) => {
@@ -553,14 +713,23 @@ impl<'a> Ev<'a, '_> {
             }
         };
         self.cur_doc.set(prev);
+        *self.calls.borrow_mut() = prev_calls;
         *slot.root.borrow_mut() = State::Done(v.clone());
         Ok(v)
     }
 
     fn resolve_ref(&self, r: &Ref, cur: &Option<Rc<Obj<'a>>>, span: Span) -> R<Val<'a>> {
         if let Some(label) = &r.doc {
-            let i = *self.labels.get(label.as_str()).ok_or_else(|| {
-                let mut known: Vec<&str> = self.labels.keys().copied().collect();
+            // 레이블은 지금 맵이 속한 파일 안에서 찾는다
+            let d = cur.as_ref().map_or(self.cur_doc.get(), |o| o.doc);
+            let file = self.docs[d].file;
+            let i = *self.labels.get(&(file, label.as_str())).ok_or_else(|| {
+                let mut known: Vec<&str> = self
+                    .labels
+                    .keys()
+                    .filter(|(f, _)| *f == file)
+                    .map(|(_, l)| *l)
+                    .collect();
                 known.sort_unstable();
                 let known = if known.is_empty() {
                     "없음".to_string()
@@ -652,6 +821,14 @@ impl<'a> Ev<'a, '_> {
         }
     }
 
+    /// `self` 는 덮기 전 값 전용이라 지역 이름으로 쓸 수 없다
+    fn not_self(&self, name: &str, span: Span) -> R<()> {
+        if name == "self" {
+            return Err(self.err(span, "self 는 예약어라 이름으로 쓸 수 없습니다"));
+        }
+        Ok(())
+    }
+
     fn call(
         &self,
         head: &'a str,
@@ -667,7 +844,50 @@ impl<'a> Ev<'a, '_> {
                 Err(self.err(span, format!("사용법: {usage}")))
             }
         };
+        // 지역 이름에 묶인 함수가 내장 이름보다 우선한다
+        if let Some(Val::Fn(f)) = lookup(env, head) {
+            let vals = args
+                .iter()
+                .map(|a| self.eval(a, env, cur))
+                .collect::<R<Vec<_>>>()?;
+            return self.apply(&f, vals, span);
+        }
         match head {
+            "fn" => {
+                let usage = "(fn [인자 …] 본문)";
+                arity(2, usage)?;
+                let NodeKind::List(items) = &args[0].kind else {
+                    return Err(self.err(span, format!("사용법: {usage}")));
+                };
+                let mut params = Vec::new();
+                for it in items {
+                    let n = match it {
+                        Item::Value(n) => n,
+                        Item::Spread(n) => {
+                            return Err(self.err(n.span, "fn 인자에는 펼치기(...)를 쓸 수 없습니다"))
+                        }
+                    };
+                    let name = Self::var_name(n).ok_or_else(|| {
+                        self.err(n.span, "fn 의 인자 자리에는 이름이 와야 합니다")
+                    })?;
+                    self.not_self(name, n.span)?;
+                    if params.contains(&name) {
+                        return Err(self.err(n.span, format!("인자 이름 '{name}' 이 겹칩니다")));
+                    }
+                    params.push(name);
+                }
+                let name = self.cur_path();
+                return Ok(Val::Fn(Rc::new(Closure {
+                    name: if name.is_empty() { "(fn)".into() } else { name },
+                    params,
+                    body: &args[1],
+                    span,
+                    env: env.clone(),
+                    cur: cur.clone(),
+                    doc: cur.as_ref().map_or(self.cur_doc.get(), |o| o.doc),
+                })));
+            }
+            "import" => return self.import(args, span),
             "let" => {
                 let usage = "(let [이름 값 …] 본문)";
                 arity(2, usage)?;
@@ -689,6 +909,7 @@ impl<'a> Ev<'a, '_> {
                     let name = Self::var_name(n).ok_or_else(|| {
                         self.err(n.span, "let 의 이름 자리에는 이름이 와야 합니다")
                     })?;
+                    self.not_self(name, n.span)?;
                     let val = self.eval(v, &e, cur)?;
                     e = bind(&e, name, val);
                 }
@@ -721,6 +942,7 @@ impl<'a> Ev<'a, '_> {
                     return Err(bad());
                 }
                 let name = Self::var_name(var).ok_or_else(bad)?;
+                self.not_self(name, var.span)?;
                 let list = match self.eval(list_n, env, cur)? {
                     Val::List(l) => l,
                     Val::None => Rc::new(Vec::new()),
@@ -791,6 +1013,9 @@ impl<'a> Ev<'a, '_> {
                 if matches!(v, Val::None) {
                     return Err(self.err(n.span, "값 없음(none)은 함수 인자로 쓸 수 없습니다"));
                 }
+                if matches!(v, Val::Fn(_)) {
+                    return Err(self.err(n.span, "DaUN 함수는 호스트 함수 인자로 쓸 수 없습니다"));
+                }
                 plain.push(self.to_value(v)?);
             }
             return f(&plain)
@@ -798,6 +1023,221 @@ impl<'a> Ev<'a, '_> {
                 .map_err(|m| self.err(span, format!("{head}: {m}")));
         }
         Err(self.err(span, format!("알 수 없는 함수 '{head}' 입니다")))
+    }
+
+    // ── 함수 ──────────────────────────────────────────────────
+
+    fn apply(&self, f: &Rc<Closure<'a>>, vals: Vec<Val<'a>>, span: Span) -> R<Val<'a>> {
+        if vals.len() != f.params.len() {
+            return Err(self.err(
+                span,
+                format!(
+                    "{} 는 인자 {}개를 받습니다 (받은 인자: {}개)",
+                    f.name,
+                    f.params.len(),
+                    vals.len()
+                ),
+            ));
+        }
+        let body = f.body as *const Node;
+        let calls = self.calls.borrow().clone();
+        // 재귀 확인: 같은 함수가 이미 호출 중이면 오류 (끝나지 않는 계산을 막는다)
+        let mut chain = Vec::new();
+        let mut c = &calls;
+        while let Some(fr) = c {
+            chain.push(fr.name.clone());
+            if fr.body == body {
+                chain.reverse();
+                chain.push(f.name.clone());
+                return Err(self
+                    .err(span, format!("재귀 호출은 쓸 수 없습니다: {}", f.name))
+                    .with_chain(chain));
+            }
+            c = &fr.next;
+        }
+        let mut env = f.env.clone();
+        for (p, v) in f.params.iter().zip(vals) {
+            env = bind(&env, p, v);
+        }
+        let frame = Some(Rc::new(Frame {
+            body,
+            name: f.name.clone(),
+            next: calls,
+        }));
+        let prev_calls = self.calls.replace(frame);
+        let prev_doc = self.cur_doc.replace(f.doc);
+        let v = self.eval(f.body, &env, &f.cur);
+        self.cur_doc.set(prev_doc);
+        *self.calls.borrow_mut() = prev_calls;
+        v
+    }
+
+    // ── 임포트 ────────────────────────────────────────────────
+
+    fn import(&self, args: &'a [Node], span: Span) -> R<Val<'a>> {
+        let usage = "사용법: (import \"경로\") 또는 (import \"경로\" \"레이블\")";
+        let path = match args {
+            [p] | [p, _] => match &p.kind {
+                NodeKind::Str(s) => s,
+                _ => return Err(self.err(p.span, "import 의 경로는 문자열 리터럴이어야 합니다")),
+            },
+            _ => return Err(self.err(span, usage)),
+        };
+        let f = *self
+            .edges
+            .get(&(span.file, path.clone()))
+            .ok_or_else(|| self.err(span, format!("임포트한 파일을 찾지 못했습니다: {path}")))?;
+        let range = self.file_docs[f].clone();
+        let name = self.file_name(f);
+        let labels = || {
+            range
+                .clone()
+                .map(|i| self.docs[i].label.unwrap_or("(레이블 없음)"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let i = match args.get(1) {
+            Some(l) => {
+                let NodeKind::Str(l) = &l.kind else {
+                    return Err(self.err(l.span, "import 의 레이블은 문자열 리터럴이어야 합니다"));
+                };
+                range
+                    .clone()
+                    .find(|&i| self.docs[i].label == Some(l.as_str()))
+                    .ok_or_else(|| {
+                        self.err(
+                            span,
+                            format!(
+                                "{name} 에 레이블이 '{l}' 인 문서가 없습니다 (있는 레이블: {})",
+                                labels()
+                            ),
+                        )
+                    })?
+            }
+            None => {
+                let public: Vec<usize> = range
+                    .clone()
+                    .filter(|&i| !self.docs[i].label.is_some_and(|l| l.starts_with('_')))
+                    .collect();
+                match public[..] {
+                    [i] => i,
+                    _ => {
+                        return Err(self.err(
+                            span,
+                            format!(
+                                "{name} 의 문서가 하나가 아닙니다. (import \"{path}\" \"레이블\") 로 고르세요 (문서: {})",
+                                labels()
+                            ),
+                        ))
+                    }
+                }
+            }
+        };
+        self.doc_root(i, span)
+    }
+
+    // ── 패치 ──────────────────────────────────────────────────
+
+    /// 패치가 덮은 값. `self` 에 덮기 전 값을 묶어 패치 값을 계산한다.
+    fn patched(&self, p: &'a Patch, env: &Env<'a>, cur: &Option<Rc<Obj<'a>>>) -> R<Val<'a>> {
+        let path = self.cur_path();
+        let shown = if path.is_empty() {
+            "(문서)"
+        } else {
+            path.as_str()
+        };
+        // 펼친 맵·계산된 키 옆에 새로 만드는 키: 그런 키가 이미 있으면 오류
+        if let (PatchOp::Add(n), Prev::Spread(key)) = (&p.op, &p.prev) {
+            let o = cur.as_ref().expect("펼친 키 패치는 맵 안에 있다");
+            if self.obj_get_dyn(o, key, p.span)?.is_some() {
+                return Err(self.err(
+                    p.span,
+                    format!("{shown}: 원본에 이미 있는 키입니다 (+ 는 새 키에만 씁니다)"),
+                ));
+            }
+            return self.eval(n, env, cur);
+        }
+        // 덮기 전 값. 펼친 키는 원본 맵에 있는지부터 확인한다.
+        let prev = match &p.prev {
+            Prev::Spread(key) => {
+                let o = cur.as_ref().expect("펼친 키 패치는 맵 안에 있다");
+                match self.obj_get_dyn(o, key, p.span)? {
+                    Some(v) => Some(v),
+                    None => return Err(self.missing(o, shown, p.span)?),
+                }
+            }
+            // 모양을 확인할 때도 계산한다
+            Prev::Node(n) if p.uses_prev || matches!(p.op, PatchOp::Value(_)) => {
+                Some(self.eval(n, env, cur)?)
+            }
+            Prev::Node(_) => None,
+        };
+        let env_p = match (&prev, p.uses_prev) {
+            (Some(v), true) => bind(env, "self", v.clone()),
+            _ => env.clone(),
+        };
+        Ok(match &p.op {
+            PatchOp::Set(n) | PatchOp::Add(n) => self.eval(n, &env_p, cur)?,
+            PatchOp::Value(n) => {
+                let v = self.eval(n, &env_p, cur)?;
+                if let Some(old) = &prev {
+                    let (a, b) = (shape_name(old), shape_name(&v));
+                    let none = matches!(old, Val::None) || matches!(v, Val::None);
+                    if a != b && !none {
+                        return Err(self.err(
+                            p.span,
+                            format!("{shown}: 원본은 {a}인데 패치는 {b}입니다 (통째로 바꾸려면 키 앞에 = 를 붙입니다)"),
+                        ));
+                    }
+                }
+                v
+            }
+            PatchOp::Merge(n) => {
+                match &prev {
+                    Some(Val::Map(_)) => {}
+                    Some(other) => {
+                        return Err(self.err(
+                            p.span,
+                            format!(
+                                "{shown}: 원본은 {}인데 패치는 맵입니다 (통째로 바꾸려면 키 앞에 = 를 붙입니다)",
+                                shape_name(other)
+                            ),
+                        ))
+                    }
+                    None => unreachable!("맵 합치기는 덮기 전 값을 쓴다"),
+                }
+                self.eval(n, &env_p, cur)?
+            }
+        })
+    }
+
+    /// 펼친 맵·계산된 키에도 없는 키를 패치할 때의 오류
+    fn missing(&self, o: &Rc<Obj<'a>>, shown: &str, span: Span) -> R<Error> {
+        // 패치가 덧붙인 키는 원본 키가 아니다
+        let from_patch = |k: &str| {
+            o.literal.get(k).is_some_and(|&i| match &o.entries[i] {
+                Entry::Pair { value, .. } => matches!(
+                    &value.kind,
+                    NodeKind::Patched(q) if matches!(q.prev, Prev::Spread(_))
+                ),
+                _ => false,
+            })
+        };
+        let mut known: Vec<String> = self
+            .obj_keys_raw(o)?
+            .into_iter()
+            .filter(|k| !from_patch(k) && !o.hidden.contains_key(k.as_str()))
+            .collect();
+        known.sort_unstable();
+        let known = if known.is_empty() {
+            "없음".into()
+        } else {
+            known.join(", ")
+        };
+        Ok(self.err(
+            span,
+            format!("{shown}: 원본에 없는 키입니다 (새로 만들려면 키 앞에 + 를 붙입니다)\n  원본에 있는 키: {known}"),
+        ))
     }
 
     // ── 내장 함수 ──────────────────────────────────────────────
@@ -870,6 +1310,9 @@ impl<'a> Ev<'a, '_> {
             (Val::Str(x), Val::Str(y)) => x == y,
             (Val::Bool(x), Val::Bool(y)) => x == y,
             (Val::Null, Val::Null) | (Val::None, Val::None) => true,
+            (Val::Fn(_), _) | (_, Val::Fn(_)) => {
+                return Err(Error::new("함수는 비교할 수 없습니다"))
+            }
             (Val::List(x), Val::List(y)) => {
                 if x.len() != y.len() {
                     return Ok(false);

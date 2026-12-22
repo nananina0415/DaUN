@@ -43,6 +43,8 @@ loot: (for id in (keys @units)
 - **구조 생성**: `...` 펼치기(템플릿 상속), 조건이 거짓이면 키·항목이 빠지는 `when`, 계산된 키.
 - **순수·지연 평가**: 입출력과 상태가 없고, 키 순서와 무관하며, 순환 참조는 경로와 함께 오류로 알려 준다.
 - **결과는 평범한 데이터** (null / bool / int / float / str / list / map) 이고, serde 로 구조체에 바로 넣을 수 있다.
+- **함수와 임포트**: `(fn [x] …)` 로 함수를 만들어 `(@_f 1)` 로 부르고, `(import "theme.daun")` 로 다른 파일의 문서를 가져온다. 재귀와 순환 임포트는 오류라 평가는 항상 끝난다.
+- **패치**: 원본 파일 위에 패치 파일을 겹쳐 일부 값만 고친다. 원본에 없는 키나 모양이 다른 값은 오류로 알려 준다.
 - **확장**: 플레이스홀더(`$이름`) 값과 호스트 함수를 애플리케이션이 넣어 준다.
 
 YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML 파일은 대부분 그대로 읽히지 않는다.
@@ -63,6 +65,8 @@ YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML
 | `(f a b)` | 함수 호출 |
 | `(calc a + b)`, `(int …)`, `(bool …)` | 중위 수식 (`(int …)` 등은 결과를 그 타입으로) |
 | `(let [x 1] …)`, `(if c a b)`, `(when c v)`, `(for x in xs …)`, `(default $p v)` | 특수 형식 |
+| `(fn [x] …)`, `(@_f 1)` | 함수 정의와 호출 |
+| `(import "a.daun")` | 다른 파일의 문서 |
 | `...식`, `(식): 값` | 펼치기, 계산된 키 |
 
 내장 함수: `+ - * /`, `== != < <= > >=`, `and or not`, `div mod floor ceil round min max abs`,
@@ -86,6 +90,32 @@ hover:   { background: @_bg.hover,   radius: @@tokens.radius }
 ```
 
 `@@` 경로가 길어지면 위의 `_bg` 처럼 **`_` 키로 별칭을 만들어 쓴다.** `_` 키는 참조만 되고 결과에는 나오지 않으며, 별칭은 값을 복사하지 않고 그 위치를 가리킨다.
+
+## 함수, 임포트, 패치
+
+```daun
+# theme.daun
+_hue: 220
+_shade: (fn [l] (fmt "hsl({} 60% {}%)" @_hue l))
+accent: (@_shade 50)
+hover: (@_shade 60)
+```
+
+```daun
+# bar.daun
+_t: (import "theme.daun")
+background: @_t.accent
+```
+
+패치 파일은 원본 위에 겹쳐 일부만 고친다. `_hue` 를 바꾸면 그 값으로 계산한 `accent`, `hover` 도 바뀐다. 키 앞 표시로 새 키(`+`), 교체(`=`), 지우기(`!`)를 하고, `self` 는 덮기 전 값이다. 문서 맨 처음의 `let:` 블록에는 패치에서만 쓰는 지역 변수를 둔다.
+
+```daun
+_hue: 10
+hover: "red"
++border: 1
+```
+
+규칙은 [SPEC.md](SPEC.md) 8–9장.
 
 ## Rust 라이브러리
 
@@ -155,6 +185,10 @@ assert_eq!(bar.height, 32);
 | `Context::register(name, f)` | 호스트 함수 `Fn(&[Value]) -> Result<Value, String>` (내장 이름은 등록 불가) |
 | `Context::eval_file(path)` | 파일 평가. 오류에 파일 이름이 붙는다 |
 | `parse(src)` + `Context::eval_parsed(src, &docs)` | 한 번 파싱해 두고 매개변수만 바꿔 여러 번 평가 |
+| `Context::eval_named(name, src)` / `eval_parsed_named` | 소스에 이름(경로)을 붙여 평가. 임포트 상대 경로의 기준이고 오류에 이름이 붙는다 |
+| `Context::eval_patched((name, src), &[(name, src)…])` | 원본 위에 패치들을 차례로 겹쳐 평가 |
+| `Context::imports(name, src)` | 임포트하는 파일 목록 (다른 파일을 거친 것 포함). 파일 감시용 |
+| `Context::set_loader(f)` / `clear_cache()` | 임포트 파일 읽는 방법 (기본: 파일 시스템) / 읽어 둔 파일 비우기 |
 | `Value::pointer("a.b.0")` | 결과 탐색 |
 
 오류는 위치와 참조 경로를 함께 보여 준다:
@@ -169,7 +203,6 @@ theme.daun:3:5: 순환 참조입니다
 ## 상태
 
 v0. 문법과 API 가 바뀔 수 있다. 오류 메시지는 한국어다.
-사용자 정의 함수와 `import` 는 아직 없다.
 
 예시: [`examples/units.daun`](examples/units.daun) (게임 데이터), [`examples/theme.daun`](examples/theme.daun) (UI 테마)
 

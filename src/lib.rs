@@ -5,9 +5,12 @@ pub mod ast;
 mod de;
 mod error;
 mod eval;
+mod import;
 mod parser;
+mod patch;
 mod value;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -19,11 +22,17 @@ pub use value::Value;
 /// 호스트 함수: 계산이 끝난 인자들을 받아 값을 돌려준다. 오류는 메시지 문자열.
 pub type HostFn = dyn Fn(&[Value]) -> Result<Value, String>;
 
-/// 평가 환경: 플레이스홀더(`$이름`) 값과 호스트 함수.
+/// 임포트 파일 읽기: 풀린 경로를 받아 원문을 돌려준다. 오류는 메시지 문자열.
+pub type Loader = dyn Fn(&str) -> Result<String, String>;
+
+/// 평가 환경: 플레이스홀더(`$이름`) 값, 호스트 함수, 임포트 파일 읽기.
 #[derive(Default)]
 pub struct Context {
     pub(crate) params: HashMap<String, Value>,
     pub(crate) functions: HashMap<String, Box<HostFn>>,
+    loader: Option<Box<Loader>>,
+    /// 읽은 임포트 파일 (경로 → 원문)
+    cache: RefCell<HashMap<String, String>>,
 }
 
 impl Context {
@@ -52,6 +61,37 @@ impl Context {
         self
     }
 
+    /// 임포트 파일을 읽는 방법을 바꾼다 (기본: 파일 시스템). 내장 파일이나 가상 파일에 쓴다.
+    /// 읽어 둔 파일은 비운다.
+    pub fn set_loader(
+        &mut self,
+        f: impl Fn(&str) -> Result<String, String> + 'static,
+    ) -> &mut Self {
+        self.loader = Some(Box::new(f));
+        self.cache.get_mut().clear();
+        self
+    }
+
+    /// 읽어 둔 임포트 파일을 비운다. 임포트한 파일이 바뀌었을 때 부른다.
+    pub fn clear_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
+    /// 임포트 파일 원문. 한 번 읽은 파일은 저장해 두고 다시 쓴다.
+    pub(crate) fn load(&self, path: &str) -> Result<String, String> {
+        if let Some(src) = self.cache.borrow().get(path) {
+            return Ok(src.clone());
+        }
+        let src = match &self.loader {
+            Some(f) => f(path)?,
+            None => std::fs::read_to_string(path).map_err(|e| e.to_string())?,
+        };
+        self.cache
+            .borrow_mut()
+            .insert(path.to_string(), src.clone());
+        Ok(src)
+    }
+
     /// 모든 문서(`---` 로 구분)를 평가한다. 레이블이 `_` 로 시작하는 문서는 결과에서 빠진다.
     pub fn eval(&self, src: &str) -> Result<Vec<Value>, Error> {
         Ok(self
@@ -62,9 +102,17 @@ impl Context {
     }
 
     /// `eval` 과 같지만 문서마다 레이블(`--- 이름`, 없으면 `None`)을 함께 돌려준다.
+    /// 임포트의 상대 경로는 실행 위치 기준이다 (이름 있는 소스는 `eval_named`).
     pub fn eval_labeled(&self, src: &str) -> Result<Vec<(Option<String>, Value)>, Error> {
         let docs = parse(src)?;
-        eval::eval_docs(self, src, &docs)
+        self.run(&[None], &[src], &docs)
+    }
+
+    /// `eval_labeled` 와 같지만 소스에 이름(보통 파일 경로)을 붙인다.
+    /// 임포트의 상대 경로는 이 이름의 폴더 기준이고, 오류에 이름이 붙는다.
+    pub fn eval_named(&self, name: &str, src: &str) -> Result<Vec<(Option<String>, Value)>, Error> {
+        let docs = parse(src).map_err(|e| e.with_file(name))?;
+        self.run(&[Some(name.to_string())], &[src], &docs)
     }
 
     /// 이미 파싱한 문서들(`parse` 결과)을 평가한다. 같은 소스를 매개변수만 바꿔 여러 번 평가할 때 쓴다.
@@ -75,7 +123,79 @@ impl Context {
         src: &str,
         docs: &[ast::Document],
     ) -> Result<Vec<(Option<String>, Value)>, Error> {
-        eval::eval_docs(self, src, docs)
+        self.run(&[None], &[src], docs)
+    }
+
+    /// `eval_parsed` 와 같지만 소스에 이름을 붙인다 (`eval_named` 처럼).
+    pub fn eval_parsed_named(
+        &self,
+        name: &str,
+        src: &str,
+        docs: &[ast::Document],
+    ) -> Result<Vec<(Option<String>, Value)>, Error> {
+        self.run(&[Some(name.to_string())], &[src], docs)
+    }
+
+    /// 원본 위에 패치들을 차례로 겹쳐 평가한다 (뒤 패치가 우선). 각각 (이름, 원문).
+    /// 패치는 평가 전 구문 트리에 겹치므로, 원본에서 패치한 값을 참조하는 값도 바뀐다.
+    /// 오류에는 문제가 난 파일 이름이 붙는다.
+    pub fn eval_patched(
+        &self,
+        base: (&str, &str),
+        patches: &[(&str, &str)],
+    ) -> Result<Vec<(Option<String>, Value)>, Error> {
+        let mut names = vec![Some(base.0.to_string())];
+        let mut srcs = vec![base.1];
+        let mut docs = parse(base.1).map_err(|e| e.with_file(base.0))?;
+        for (i, (name, src)) in patches.iter().enumerate() {
+            names.push(Some(name.to_string()));
+            srcs.push(src);
+            let pdocs = parser::Parser::patch(src, i + 1)
+                .parse_file()
+                .map_err(|e| e.with_file(*name))?;
+            let files = patch::Files {
+                names: &names,
+                srcs: &srcs,
+            };
+            patch::apply(&mut docs, pdocs, &files)?;
+        }
+        self.run(&names, &srcs, &docs)
+    }
+
+    /// 소스가 (다른 파일을 거쳐서라도) 임포트하는 파일들의 풀린 경로. 바뀌면 다시 평가할 파일 목록으로 쓴다.
+    pub fn imports(&self, name: Option<&str>, src: &str) -> Result<Vec<String>, Error> {
+        let docs = parse(src).map_err(|e| match name {
+            Some(n) => e.with_file(n),
+            None => e,
+        })?;
+        let set = import::load_all(self, &[name.map(str::to_string)], &[src], &docs)?;
+        Ok(set.loaded.into_iter().map(|l| l.name).collect())
+    }
+
+    /// 처음 파일들(원본 + 패치)과 원본 문서들로 임포트를 불러와 평가한다.
+    fn run(
+        &self,
+        names: &[Option<String>],
+        srcs: &[&str],
+        docs: &[ast::Document],
+    ) -> Result<Vec<(Option<String>, Value)>, Error> {
+        let set = import::load_all(self, names, srcs, docs)?;
+        let mut files: Vec<eval::File> = names
+            .iter()
+            .zip(srcs)
+            .enumerate()
+            .map(|(i, (n, s))| eval::File {
+                name: n.as_deref(),
+                src: s,
+                docs: if i == 0 { docs } else { &[] },
+            })
+            .collect();
+        files.extend(set.loaded.iter().map(|l| eval::File {
+            name: Some(&l.name),
+            src: &l.src,
+            docs: &l.docs,
+        }));
+        eval::eval_files(self, &files, &set.edges)
     }
 
     /// 문서가 정확히 하나인 소스를 평가한다.
@@ -97,7 +217,11 @@ impl Context {
         let src = std::fs::read_to_string(path).map_err(|e| {
             Error::new(format!("파일을 읽을 수 없습니다: {e}")).with_file(name.clone())
         })?;
-        self.eval(&src).map_err(|e| e.with_file(name))
+        Ok(self
+            .eval_named(&name, &src)?
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect())
     }
 
     /// 문서 하나를 평가해서 구조체로 바꾼다.

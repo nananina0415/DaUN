@@ -42,9 +42,11 @@ impl Error {
         self
     }
 
-    /// 오류 메시지에 파일 이름을 붙인다.
+    /// 오류 메시지에 파일 이름을 붙인다. 이미 붙어 있으면(임포트한 파일의 오류 등) 그대로 둔다.
     pub fn with_file(mut self, file: impl Into<String>) -> Self {
-        self.file = Some(file.into());
+        if self.file.is_none() {
+            self.file = Some(file.into());
+        }
         self
     }
 }
