@@ -17,7 +17,7 @@ pub(super) type Contract = Rc<Vec<Rc<FnTy>>>;
 #[derive(Debug, PartialEq)]
 pub(super) enum Ty {
     Basic(BasicType),
-    Literal(String),
+    Literal(Literal),
     Map {
         fields: Vec<FieldTy>,
         /// 적지 않은 키도 허용
@@ -106,7 +106,7 @@ impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Ty::Basic(t) => f.write_str(t.name()),
-            Ty::Literal(s) => write!(f, "{s:?}"),
+            Ty::Literal(l) => write!(f, "{l}"),
             Ty::Map { fields, open } => {
                 let mut all: Vec<String> = fields
                     .iter()
@@ -300,7 +300,10 @@ fn spread_dynamic(s: &SchemaSpread) -> bool {
 
 fn schema_dynamic(s: &SchemaNode) -> bool {
     match &s.kind {
-        SchemaKind::Type(_) | SchemaKind::Literal(_) | SchemaKind::Nothing => false,
+        SchemaKind::Type(_)
+        | SchemaKind::Literal(_)
+        | SchemaKind::Nothing
+        | SchemaKind::Invalid => false,
         SchemaKind::Map(e) => e.iter().any(entry_dynamic),
         SchemaKind::List(a) | SchemaKind::Nullable(a) => schema_dynamic(a),
         SchemaKind::Union(all) => all.iter().any(schema_dynamic),
@@ -337,6 +340,10 @@ fn find_param(n: &Node, name: &str) -> Option<Span> {
         NodeKind::Apply { func, args } => {
             find_param(func, name).or_else(|| args.iter().find_map(|a| find_param(a, name)))
         }
+        NodeKind::Match { value, arms } => find_param(value, name).or_else(|| {
+            let mut all = arms.iter().flat_map(|a| &a.body);
+            all.find_map(|b| find_param(b, name))
+        }),
         NodeKind::Patched(p) => {
             let (PatchOp::Set(v) | PatchOp::Value(v) | PatchOp::Merge(v) | PatchOp::Add(v)) = &p.op;
             find_param(v, name).or_else(|| match &p.prev {
@@ -447,10 +454,10 @@ impl<'a> Ev<'a, '_> {
     fn in_doc<T>(&self, doc: usize, f: impl FnOnce() -> R<T>) -> R<T> {
         let prev = self.cur_doc.replace(doc);
         let prev_calls = self.calls.replace(None);
-        let r = f()?;
+        let r = f();
         self.cur_doc.set(prev);
         *self.calls.borrow_mut() = prev_calls;
-        Ok(r)
+        r
     }
 
     /// 공개 이름의 함수 단언은 호스트 함수에 대한 것이다
@@ -618,6 +625,7 @@ impl<'a> Ev<'a, '_> {
                 list,
                 cond,
                 body,
+                ..
             } => {
                 let items = match self.eval(list, env, &None)? {
                     Val::List(l) => l,
@@ -702,7 +710,8 @@ impl<'a> Ev<'a, '_> {
         let all = |l: &'a [SchemaNode]| l.iter().map(must).collect::<R<Vec<Ty>>>();
         Ok(Some(match &s.kind {
             SchemaKind::Type(t) => Ty::Basic(*t),
-            SchemaKind::Literal(s) => Ty::Literal(s.clone()),
+            SchemaKind::Literal(t) => Ty::Literal(t.clone()),
+            SchemaKind::Invalid => return Err(self.err(s.span, "읽지 못한 스키마입니다")),
             SchemaKind::Map(entries) => {
                 let mut fields = Vec::new();
                 let open = self.entries(entries, env, false, false, &mut fields)?;
@@ -841,6 +850,28 @@ impl<'a> Ev<'a, '_> {
         Ok(())
     }
 
+    /// 문서 최상위 키의 단언마다 검사한 결과
+    pub(super) fn doc_errors(&self, i: usize) -> Vec<Error> {
+        let slot = &self.docs[i];
+        let base = slot.label.unwrap_or("");
+        let (root, asserts) = match (self.doc_root(i, slot.node.span), self.doc_asserts(i)) {
+            (Ok(r), Ok(a)) => (r, a),
+            (_, Err(e)) => return vec![e],
+            _ => return Vec::new(),
+        };
+        asserts
+            .iter()
+            .filter_map(|a| match &a.target {
+                Target::Path(p) => self
+                    .check_at(root.clone(), p, &a.ty, base, a.span, |at| {
+                        locate(slot.node, at)
+                    })
+                    .err(),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// 문서 최상위 키의 단언을 검사한다
     pub(super) fn check_doc(&self, i: usize) -> R<()> {
         let slot = &self.docs[i];
@@ -882,7 +913,7 @@ impl<'a> Ev<'a, '_> {
     }
 
     /// `root` 에서 `path` 를 따라간 값을 검사한다. 그 자리가 없으면 검사하지 않는다.
-    fn check_at(
+    pub(super) fn check_at(
         &self,
         root: Val<'a>,
         path: &[Seg],
@@ -919,6 +950,40 @@ impl<'a> Ev<'a, '_> {
         Ok(())
     }
 
+    /// `match`: 값에 맞는 첫 갈래의 식. `None` 이면 `nothing`.
+    pub(super) fn pick(&self, v: &Val<'a>, arms: &'a [Arm], span: Span) -> R<Option<&'a Node>> {
+        for a in arms {
+            let fits = match &a.pattern {
+                None => true,
+                Some(p) => {
+                    let ty = self.ty(p, &None)?.expect("패턴에는 조건식이 없다");
+                    let prev = self.deciding.replace(true);
+                    let m = self.mismatch(v, &ty, &mut Vec::new());
+                    self.deciding.set(prev);
+                    m?.is_none()
+                }
+            };
+            if fits {
+                return Ok(a.body.as_ref());
+            }
+        }
+        let all = arms.iter().flat_map(|a| &a.pattern);
+        let all = all
+            .map(|p| Ok(self.ty(p, &None)?.map_or(String::new(), |t| t.to_string())))
+            .collect::<R<Vec<_>>>()?;
+        Err(self.err(
+            span,
+            format!(
+                "맞는 갈래가 없습니다: {} (갈래: {}). 나머지는 else -> 식 으로 받습니다",
+                match v {
+                    Val::None => "nothing".to_string(),
+                    v => show(v),
+                },
+                all.join(", ")
+            ),
+        ))
+    }
+
     /// 값이 스키마에 맞으면 `None`
     fn mismatch(&self, v: &Val<'a>, ty: &Ty, path: &mut Vec<Seg>) -> R<Option<Mismatch>> {
         let no = |path: &[Seg], message: String| {
@@ -937,9 +1002,28 @@ impl<'a> Ev<'a, '_> {
                 format!("단언은 {ty} 인데 값은 {} 입니다{hint}", show(v)),
             )
         };
+        self.cost(1, Span::default())?;
         match (ty, v) {
             (Ty::Basic(t), _) if t.name() == tname(v) => Ok(None),
-            (Ty::Literal(s), Val::Str(x)) if **x == **s => Ok(None),
+            (Ty::Literal(l), _) => {
+                let same = match (l, v) {
+                    (Literal::Str(s), Val::Str(x)) => **x == **s,
+                    (Literal::Bool(a), Val::Bool(b)) => a == b,
+                    // 숫자는 `==` 처럼 수치로 비교한다
+                    (Literal::Int(i), Val::Int(_) | Val::Float(_)) => {
+                        self.equal(&Val::Int(*i), v)?
+                    }
+                    (Literal::Float(x), Val::Int(_) | Val::Float(_)) => {
+                        self.equal(&Val::Float(*x), v)?
+                    }
+                    _ => false,
+                };
+                if same {
+                    Ok(None)
+                } else {
+                    expected(path)
+                }
+            }
             (Ty::List(t), Val::List(l)) => {
                 for (i, x) in l.iter().enumerate() {
                     path.push(Seg::Index(i));
@@ -953,7 +1037,11 @@ impl<'a> Ev<'a, '_> {
             }
             (Ty::Map { fields, open }, Val::Map(m)) => {
                 for f in fields {
-                    match self.map_get(m, &f.name, Span::default())? {
+                    let x = match self.map_get(m, &f.name, Span::default()) {
+                        Err(e) if e.unknown && !self.deciding.get() => continue,
+                        x => x?,
+                    };
+                    match x {
                         None | Some(Val::None) if f.optional => {}
                         None | Some(Val::None) => {
                             return no(path, format!("키 '{}' 가 없습니다 (단언: {ty})", f.name))
@@ -971,15 +1059,22 @@ impl<'a> Ev<'a, '_> {
                 if *open {
                     return Ok(None);
                 }
-                for k in self.public_keys(m)? {
+                let keys = match self.public_keys(m) {
+                    Err(e) if e.unknown && !self.deciding.get() => return Ok(None),
+                    k => k?,
+                };
+                for k in keys {
                     if fields.iter().any(|f| f.name == k) {
                         continue;
                     }
-                    if matches!(
-                        self.map_get(m, &k, Span::default())?,
-                        None | Some(Val::None)
-                    ) {
-                        continue;
+                    match self.map_get(m, &k, Span::default()) {
+                        // 값은 몰라도 키는 있다
+                        Err(e) if e.unknown => {}
+                        x => {
+                            if matches!(x?, None | Some(Val::None)) {
+                                continue;
+                            }
+                        }
                     }
                     path.push(Seg::Key(k));
                     let r = no(
@@ -997,6 +1092,10 @@ impl<'a> Ev<'a, '_> {
             (Ty::Fn(t), Val::Fn(f)) => {
                 // 단언대로 부를 수 있어야 하므로 받는 인자 수가 똑같아야 한다
                 let n = f.params.len();
+                // 내장 함수는 부를 때 인자를 확인한다
+                if matches!(f.body, Body::Builtin(_)) {
+                    return Ok(None);
+                }
                 if t.rest.is_none() && t.required.len() == n && t.optional.is_empty() {
                     return Ok(None);
                 }

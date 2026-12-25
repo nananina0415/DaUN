@@ -9,6 +9,8 @@ pub struct Error {
     pub column: usize,
     /// 참조를 따라온 경로 (순환 참조 등). 예: `["a", "b", "a"]`
     pub chain: Vec<String>,
+    /// 앱이 넣는 값을 몰라서 계산하지 못했다 (`Context::check` 안에서만 쓴다)
+    pub(crate) unknown: bool,
 }
 
 impl Error {
@@ -24,6 +26,7 @@ impl Error {
             line,
             column,
             chain: Vec::new(),
+            unknown: false,
         }
     }
 
@@ -34,6 +37,7 @@ impl Error {
             line: 0,
             column: 0,
             chain: Vec::new(),
+            unknown: false,
         }
     }
 

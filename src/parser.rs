@@ -30,6 +30,9 @@ const NOT_BP: u8 = 5;
 /// 머리에 오면 안쪽을 중위식으로 읽는 형식
 const INFIX_HEADS: [&str; 5] = ["calc", "int", "float", "bool", "str"];
 
+/// 첫 인자로 함수를 받는 내장 함수
+const LIST_HEADS: [&str; 4] = ["map", "filter", "fold", "flatmap"];
+
 fn is_ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_'
 }
@@ -51,6 +54,10 @@ pub(crate) struct Parser<'s> {
     schemas: Vec<SchemaBlock>,
     /// 이미 나온 `$$` 블록 이름
     schema_names: HashSet<String>,
+    /// 오류가 있어도 계속 읽는 방식이면 지금까지의 오류들. 아니면 `None`.
+    errors: Option<Vec<Error>>,
+    /// 지금 들어와 있는 괄호 수 (오류 복구용)
+    depth: usize,
 }
 
 impl<'s> Parser<'s> {
@@ -68,6 +75,8 @@ impl<'s> Parser<'s> {
             patch: false,
             schemas: Vec::new(),
             schema_names: HashSet::new(),
+            errors: None,
+            depth: 0,
         }
     }
 
@@ -93,6 +102,140 @@ impl<'s> Parser<'s> {
         self.peek_n(1)
             .is_some_and(|c| is_ident_start(c) || c == b'"')
             .then_some(mark)
+    }
+
+    // ── 오류 복구 ──────────────────────────────────────────────
+
+    /// 오류를 모으면서 끝까지 읽는다. 읽지 못한 값은 `NodeKind::Invalid` 가 된다.
+    pub(crate) fn parse_lenient(mut self) -> (Vec<Document>, Vec<Error>) {
+        self.errors = Some(Vec::new());
+        let docs = match self.parse_file() {
+            Ok(d) => d,
+            Err(e) => {
+                self.errors.get_or_insert_default().push(e);
+                Vec::new()
+            }
+        };
+        (docs, self.errors.unwrap_or_default())
+    }
+
+    fn lenient(&self) -> bool {
+        self.errors.is_some()
+    }
+
+    /// 복구할 수 있는 오류: 모으는 중이면 적어 두고 계속한다
+    fn soft(&mut self, e: Error) -> R<()> {
+        match &mut self.errors {
+            Some(all) => {
+                // 한 자리의 오류는 하나만 남긴다
+                if !all.iter().any(|x| (x.line, x.column) == (e.line, e.column)) {
+                    all.push(e);
+                }
+                Ok(())
+            }
+            None => Err(e),
+        }
+    }
+
+    /// 복구할 수 있는 오류를 적고, 읽지 못한 값을 돌려준다
+    fn soft_node(&mut self, start: usize, e: Error) -> R<Node> {
+        self.soft(e)?;
+        Ok(Node {
+            kind: NodeKind::Invalid,
+            span: self.span_from(start),
+        })
+    }
+
+    /// 오류를 적지 않고 미리 읽어 본다
+    fn probe<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let errors = self.errors.take();
+        let depth = self.depth;
+        let r = f(self);
+        self.errors = errors;
+        self.depth = depth;
+        r
+    }
+
+    /// 괄호 안을 끝내야 하는지: 파일 끝, 또는 (복구 중에) 닫히지 않은 채 다음 최상위 항목이 시작됨
+    fn flow_eof(&self) -> bool {
+        if self.eof() {
+            return true;
+        }
+        if !self.lenient() || self.col() != 0 {
+            return false;
+        }
+        let word = self.peek_word();
+        self.is_doc_sep()
+            || self.starts("$$")
+            || !word.is_empty() && self.b.get(self.pos + word.len()) == Some(&b':')
+    }
+
+    /// `start` 에서 시작한 읽지 못한 값을 건너뛴다. 괄호로 시작하면 짝이 맞는 괄호까지.
+    fn skip_bad(&mut self, start: usize) {
+        self.pos = start;
+        let mut open = 0usize;
+        while !self.flow_eof() || self.pos == start && !self.eof() {
+            match self.b[self.pos] {
+                b'"' => {
+                    let at = self.pos;
+                    if self.string().is_err() {
+                        self.pos = at + 1;
+                        while !matches!(self.peek(), None | Some(b'\n')) {
+                            self.pos += 1;
+                        }
+                    }
+                    continue;
+                }
+                b'#' => {
+                    self.skip_comment();
+                    continue;
+                }
+                b'(' | b'[' | b'{' => open += 1,
+                b')' | b']' | b'}' => {
+                    if open == 0 {
+                        return;
+                    }
+                    open -= 1;
+                    if open == 0 {
+                        self.pos += 1;
+                        return;
+                    }
+                }
+                b' ' | b'\t' | b',' if open == 0 && self.depth > 0 => return,
+                b'\n' | b'\r' if open == 0 => return,
+                _ => {}
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// 줄 끝까지 건너뛴다
+    fn skip_line(&mut self) {
+        while !matches!(self.peek(), None | Some(b'\n')) {
+            self.pos += 1;
+        }
+        if !self.eof() {
+            self.pos += 1;
+        }
+    }
+
+    /// `at` 에서 시작한 읽지 못한 블록 항목을 건너뛴다: 지금 줄과 그보다 깊은 줄들
+    fn skip_entry(&mut self, indent: usize, at: usize) {
+        self.depth = 0;
+        if self.col() != 0 || self.pos == at {
+            self.skip_line();
+        }
+        loop {
+            self.skip_blank_lines();
+            let ls = self.pos;
+            self.skip_spaces();
+            let ind = self.pos - ls;
+            self.pos = ls;
+            if self.eof() || ind <= indent {
+                return;
+            }
+            self.skip_line();
+        }
     }
 
     // ── 기본 도구 ──────────────────────────────────────────────
@@ -129,7 +272,10 @@ impl<'s> Parser<'s> {
     }
     /// 현재 줄에서의 열 (바이트). 들여쓰기 계산용이라 앞부분은 공백과 '-' 뿐이다.
     fn col(&self) -> usize {
-        let ls = self.src[..self.pos].rfind('\n').map_or(0, |i| i + 1);
+        let ls = self.b[..self.pos]
+            .iter()
+            .rposition(|&c| c == b'\n')
+            .map_or(0, |i| i + 1);
         self.pos - ls
     }
 
@@ -153,7 +299,13 @@ impl<'s> Parser<'s> {
     }
     fn end_line(&mut self) -> R<()> {
         if !self.rest_blank() {
-            return Err(self.err(self.pos, "줄 끝에 예상치 못한 내용이 있습니다"));
+            if self.lenient() && self.col() == 0 {
+                return Ok(());
+            }
+            self.soft(self.err(self.pos, "줄 끝에 예상치 못한 내용이 있습니다"))?;
+            while !matches!(self.peek(), None | Some(b'\n' | b'\r')) {
+                self.pos += 1;
+            }
         }
         if self.peek() == Some(b'\r') {
             self.pos += 1;
@@ -187,7 +339,8 @@ impl<'s> Parser<'s> {
             self.pos += 1;
         }
         if self.peek() == Some(b'\t') {
-            return Err(self.err(self.pos, "들여쓰기에는 탭을 쓸 수 없습니다 (공백만)"));
+            self.soft(self.err(self.pos, "들여쓰기에는 탭을 쓸 수 없습니다 (공백만)"))?;
+            self.skip_spaces();
         }
         Ok(self.pos - start)
     }
@@ -234,9 +387,17 @@ impl<'s> Parser<'s> {
             label = self.doc_sep()?;
         }
         loop {
-            let (body, more, next) = self.parse_document()?;
+            let start = self.pos;
+            let (body, end, more, next) = self.parse_document()?;
+            let (name, label_span) = label.unzip();
             docs.push(Document {
-                label,
+                label: name,
+                label_span,
+                span: Span {
+                    start,
+                    end,
+                    file: self.file,
+                },
                 body,
                 schemas: std::mem::take(&mut self.schemas),
             });
@@ -248,16 +409,16 @@ impl<'s> Parser<'s> {
     }
 
     /// `---` 와 뒤따르는 레이블(선택)을 읽는다. 레이블은 파일 안에서 겹칠 수 없다.
-    fn doc_sep(&mut self) -> R<Option<String>> {
+    fn doc_sep(&mut self) -> R<Option<(String, Span)>> {
         self.pos += 3;
         self.skip_spaces();
         let label = if self.peek().is_some_and(is_ident_start) {
             let at = self.pos;
             let name = self.ident().to_string();
             if !self.labels.insert(name.clone()) {
-                return Err(self.err(at, format!("레이블 '{name}' 이 이미 있습니다")));
+                self.soft(self.err(at, format!("레이블 '{name}' 이 이미 있습니다")))?;
             }
-            Some(name)
+            Some((name, self.span_from(at)))
         } else {
             None
         };
@@ -265,8 +426,9 @@ impl<'s> Parser<'s> {
         Ok(label)
     }
 
-    /// (문서 내용, 뒤에 문서가 더 있는지, 다음 문서의 레이블)
-    fn parse_document(&mut self) -> R<(Node, bool, Option<String>)> {
+    /// (문서 내용, 끝나는 자리, 뒤에 문서가 더 있는지, 다음 문서의 레이블)
+    #[allow(clippy::type_complexity)]
+    fn parse_document(&mut self) -> R<(Node, usize, bool, Option<(String, Span)>)> {
         self.skip_blank_lines();
         let start = self.pos;
         let empty = |p: &Self| Node {
@@ -274,26 +436,44 @@ impl<'s> Parser<'s> {
             span: p.span_from(start),
         };
         if self.eof() {
-            return Ok((empty(self), false, None));
+            return Ok((empty(self), self.pos, false, None));
         }
         if self.is_doc_sep() {
             let n = empty(self);
+            let end = self.pos;
             let next = self.doc_sep()?;
-            return Ok((n, true, next));
+            return Ok((n, end, true, next));
         }
-        if self.measure_indent()? != 0 {
-            return Err(self.err(self.pos, "문서 최상위는 들여쓰기 없이 시작해야 합니다"));
+        let ind = self.measure_indent()?;
+        if ind != 0 {
+            self.soft(self.err(self.pos, "문서 최상위는 들여쓰기 없이 시작해야 합니다"))?;
         }
-        let node = self.parse_block(0)?;
-        if self.eof() {
-            return Ok((node, false, None));
+        let mut node = self.parse_block(ind)?;
+        loop {
+            let end = self.pos;
+            if self.eof() {
+                return Ok((node, end, false, None));
+            }
+            if self.is_doc_sep() {
+                let next = self.doc_sep()?;
+                return Ok((node, end, true, next));
+            }
+            let ind = self.measure_indent()?;
+            self.soft(self.err(self.pos, "들여쓰기가 맞지 않거나 예상치 못한 내용입니다"))?;
+            // 복구: 남은 내용을 같은 문서의 항목으로 이어 읽는다
+            let more = self.parse_block(ind)?;
+            if self.pos == end {
+                self.skip_line();
+                self.skip_blank_lines();
+            }
+            match (&mut node.kind, more.kind) {
+                (NodeKind::Map(a), NodeKind::Map(b)) => a.extend(b),
+                (NodeKind::Map(_) | NodeKind::List(_), _) => {}
+                (_, NodeKind::Map(b)) => node.kind = NodeKind::Map(b),
+                _ => {}
+            }
+            node.span.end = self.pos;
         }
-        if self.is_doc_sep() {
-            let next = self.doc_sep()?;
-            return Ok((node, true, next));
-        }
-        self.measure_indent()?;
-        Err(self.err(self.pos, "들여쓰기가 맞지 않거나 예상치 못한 내용입니다"))
     }
 
     // ── 블록 (들여쓰기) ────────────────────────────────────────
@@ -333,7 +513,7 @@ impl<'s> Parser<'s> {
                 true
             }
             Some(b'"') if !self.starts("\"\"\"") => self.string().is_ok(),
-            Some(b'(') => self.paren().is_ok(),
+            Some(b'(') => self.probe(|p| p.paren().is_ok()),
             _ => false,
         };
         let result = ok && {
@@ -367,7 +547,9 @@ impl<'s> Parser<'s> {
             return Ok(false);
         }
         if ind > indent {
-            return Err(self.err(self.pos, "들여쓰기가 맞지 않습니다 (위 항목보다 깊습니다)"));
+            self.soft(self.err(self.pos, "들여쓰기가 맞지 않습니다 (위 항목보다 깊습니다)"))?;
+            self.skip_entry(indent, self.pos);
+            return self.next_line_in_block(indent);
         }
         Ok(true)
     }
@@ -377,44 +559,67 @@ impl<'s> Parser<'s> {
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         loop {
-            if self.starts("$$") {
-                self.schema_block(indent)?;
-            } else if self.starts("...") {
-                self.pos += 3;
-                let v = self.value()?;
-                self.end_line()?;
-                self.skip_blank_lines();
-                entries.push(Entry::Spread(v));
-            } else if self.peek_mark().is_some() {
-                entries.push(self.mark_entry(Some(indent), &mut seen)?);
-            } else if self.at_let_key() {
-                let start = self.pos;
-                let key = self.key()?;
-                self.check_dup(&key, &mut seen)?;
-                let span = self.span_from(start);
-                self.skip_spaces();
-                self.expect(b':', "':' 가 와야 합니다")?;
-                let value = self.after_colon(indent, &key)?;
-                entries.push(Entry::Let { span, value });
-            } else {
-                let key = self.key()?;
-                self.check_dup(&key, &mut seen)?;
-                self.skip_spaces();
-                self.expect(b':', "':' 가 와야 합니다")?;
-                let value = self.after_colon(indent, &key)?;
-                entries.push(Entry::Pair { key, value });
+            let at = self.pos;
+            if let Err(e) = self.block_entry(indent, &mut entries, &mut seen) {
+                self.soft(e)?;
+                self.skip_entry(indent, at);
             }
             if !self.next_line_in_block(indent)? {
                 break;
             }
-            if self.is_list_item() || !self.is_map_entry_start() {
-                return Err(self.err(self.pos, "맵 항목(키: 값)이 와야 합니다"));
+            while self.is_list_item() || !self.is_map_entry_start() {
+                let at = self.pos;
+                self.soft(self.err(at, "맵 항목(키: 값)이 와야 합니다"))?;
+                self.skip_entry(indent, self.pos);
+                if !self.next_line_in_block(indent)? {
+                    return Ok(Node {
+                        kind: NodeKind::Map(entries),
+                        span: self.span_from(start),
+                    });
+                }
             }
         }
         Ok(Node {
             kind: NodeKind::Map(entries),
             span: self.span_from(start),
         })
+    }
+
+    /// 블록 맵의 항목 하나. 다음 내용 줄의 처음에서 끝난다.
+    fn block_entry(
+        &mut self,
+        indent: usize,
+        entries: &mut Vec<Entry>,
+        seen: &mut HashSet<String>,
+    ) -> R<()> {
+        if self.starts("$$") {
+            self.schema_block(indent)?;
+        } else if self.starts("...") {
+            self.pos += 3;
+            let v = self.value()?;
+            self.end_line()?;
+            self.skip_blank_lines();
+            entries.push(Entry::Spread(v));
+        } else if self.peek_mark().is_some() {
+            entries.push(self.mark_entry(Some(indent), seen)?);
+        } else if self.at_let_key() {
+            let start = self.pos;
+            let key = self.key()?;
+            self.check_dup(&key, seen)?;
+            let span = self.span_from(start);
+            self.skip_spaces();
+            self.expect(b':', "':' 가 와야 합니다")?;
+            let value = self.after_colon(indent, &key)?;
+            entries.push(Entry::Let { span, value });
+        } else {
+            let key = self.key()?;
+            self.check_dup(&key, seen)?;
+            self.skip_spaces();
+            self.expect(b':', "':' 가 와야 합니다")?;
+            let value = self.after_colon(indent, &key)?;
+            entries.push(Entry::Pair { key, value });
+        }
+        Ok(())
     }
 
     /// `키:` 다음: 같은 줄의 값, 또는 다음 줄부터 더 깊이 들여쓴 블록
@@ -434,7 +639,7 @@ impl<'s> Parser<'s> {
                     Key::Name(_, s) => s.start,
                     Key::Computed(n) => n.span.start,
                 };
-                return Err(self.err(at, "값이 없습니다 (빈 값은 null 로 씁니다)"));
+                return self.soft_node(at, self.err(at, "값이 없습니다 (빈 값은 null 로 씁니다)"));
             }
             self.parse_block(ind)
         } else {
@@ -461,9 +666,10 @@ impl<'s> Parser<'s> {
                 };
                 if ind <= indent {
                     self.pos = ls;
-                    return Err(self.err(ls, "리스트 항목의 값이 없습니다"));
+                    Item::Value(self.soft_node(ls, self.err(ls, "리스트 항목의 값이 없습니다"))?)
+                } else {
+                    Item::Value(self.parse_block(ind)?)
                 }
-                Item::Value(self.parse_block(ind)?)
             } else {
                 let col = self.col();
                 if self.starts("...") {
@@ -487,8 +693,15 @@ impl<'s> Parser<'s> {
             if !self.next_line_in_block(indent)? {
                 break;
             }
-            if !self.is_list_item() {
-                return Err(self.err(self.pos, "리스트 항목(- …)이 와야 합니다"));
+            while !self.is_list_item() {
+                self.soft(self.err(self.pos, "리스트 항목(- …)이 와야 합니다"))?;
+                self.skip_entry(indent, self.pos);
+                if !self.next_line_in_block(indent)? {
+                    return Ok(Node {
+                        kind: NodeKind::List(items),
+                        span: self.span_from(start),
+                    });
+                }
             }
         }
         Ok(Node {
@@ -543,10 +756,10 @@ impl<'s> Parser<'s> {
         })
     }
 
-    fn check_dup(&self, key: &Key, seen: &mut HashSet<String>) -> R<()> {
+    fn check_dup(&mut self, key: &Key, seen: &mut HashSet<String>) -> R<()> {
         if let Key::Name(k, span) = key {
             if !seen.insert(k.clone()) {
-                return Err(self.err(span.start, format!("키 '{k}' 가 같은 맵에 두 번 있습니다")));
+                self.soft(self.err(span.start, format!("키 '{k}' 가 같은 맵에 두 번 있습니다")))?;
             }
         }
         Ok(())
@@ -573,6 +786,26 @@ impl<'s> Parser<'s> {
 
     /// 값 하나. 호출 전에 앞 공백은 건너뛴 상태여야 한다.
     pub(crate) fn value(&mut self) -> R<Node> {
+        let start = self.pos;
+        let depth = self.depth;
+        if depth > 0 && self.lenient() && self.flow_eof() {
+            return self.soft_node(start, self.err(start, "값이 와야 합니다"));
+        }
+        match self.value_strict() {
+            Err(e) if self.lenient() => {
+                self.soft(e)?;
+                self.depth = depth;
+                self.skip_bad(start);
+                Ok(Node {
+                    kind: NodeKind::Invalid,
+                    span: self.span_from(start),
+                })
+            }
+            r => r,
+        }
+    }
+
+    fn value_strict(&mut self) -> R<Node> {
         let start = self.pos;
         let kind = match self.peek() {
             None => return Err(self.err(self.pos, "값이 와야 합니다")),
@@ -813,7 +1046,50 @@ impl<'s> Parser<'s> {
             self.pos += 1;
             path.push(self.seg()?);
         }
+        // 쓰다 만 경로 `$theme.` 은 앞부분까지만 살린다
+        if self.lenient() && self.peek() == Some(b'.') && self.peek_n(1) != Some(b'.') {
+            self.pos += 1;
+            self.soft(self.err(self.pos, "경로 이름이 와야 합니다"))?;
+        }
         Ok(path)
+    }
+
+    /// 괄호 안의 항목들을 닫는 글자까지 읽는다. `item` 은 항목 하나를 읽는다.
+    fn flow_items(
+        &mut self,
+        start: usize,
+        close: u8,
+        mut item: impl FnMut(&mut Self) -> R<()>,
+    ) -> R<()> {
+        self.depth += 1;
+        loop {
+            self.skip_ws_flow();
+            if self.flow_eof() {
+                let msg = format!("닫는 {} 가 없습니다", close as char);
+                self.soft(self.err(start, msg))?;
+                break;
+            }
+            if self.peek() == Some(close) {
+                self.pos += 1;
+                break;
+            }
+            let at = self.pos;
+            if let Err(e) = item(self) {
+                self.soft(e)?;
+                if self.pos == at {
+                    self.skip_bad(at);
+                }
+            }
+            // 복구: 짝이 맞지 않는 닫는 괄호는 바깥 괄호의 것으로 본다
+            if self.pos == at {
+                if matches!(self.peek(), Some(b')' | b']' | b'}')) {
+                    break;
+                }
+                self.pos += self.src[at..].chars().next().map_or(0, char::len_utf8);
+            }
+        }
+        self.depth -= 1;
+        Ok(())
     }
 
     fn flow_map(&mut self) -> R<Node> {
@@ -821,46 +1097,41 @@ impl<'s> Parser<'s> {
         self.pos += 1;
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
-        loop {
-            self.skip_ws_flow();
-            match self.peek() {
-                None => return Err(self.err(start, "닫는 } 가 없습니다")),
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ if self.starts("...") => {
-                    self.pos += 3;
-                    entries.push(Entry::Spread(self.value()?));
-                }
-                _ if self.peek_mark().is_some() => {
-                    entries.push(self.mark_entry(None, &mut seen)?);
-                }
-                _ if self.at_let_key() => {
-                    let start = self.pos;
-                    let key = self.key()?;
-                    self.check_dup(&key, &mut seen)?;
-                    let span = self.span_from(start);
-                    self.skip_ws_flow();
-                    self.expect(b':', "':' 가 와야 합니다")?;
-                    self.skip_ws_flow();
-                    let value = self.value()?;
-                    entries.push(Entry::Let { span, value });
-                }
-                _ => {
-                    let key = self.key()?;
-                    self.check_dup(&key, &mut seen)?;
-                    self.skip_ws_flow();
-                    self.expect(b':', "':' 가 와야 합니다")?;
-                    self.skip_ws_flow();
-                    let value = self.value()?;
-                    entries.push(Entry::Pair { key, value });
-                }
-            }
-        }
+        self.flow_items(start, b'}', |p| {
+            entries.push(p.flow_entry(&mut seen)?);
+            Ok(())
+        })?;
         Ok(Node {
             kind: NodeKind::Map(entries),
             span: self.span_from(start),
+        })
+    }
+
+    fn flow_entry(&mut self, seen: &mut HashSet<String>) -> R<Entry> {
+        if self.starts("...") {
+            self.pos += 3;
+            return Ok(Entry::Spread(self.value()?));
+        }
+        if self.peek_mark().is_some() {
+            return self.mark_entry(None, seen);
+        }
+        let is_let = self.at_let_key();
+        let start = self.pos;
+        let key = self.key()?;
+        self.check_dup(&key, seen)?;
+        let span = self.span_from(start);
+        self.skip_ws_flow();
+        let value = if self.peek() == Some(b':') {
+            self.pos += 1;
+            self.skip_ws_flow();
+            self.value()?
+        } else {
+            self.soft_node(start, self.err(self.pos, "':' 가 와야 합니다"))?
+        };
+        Ok(if is_let {
+            Entry::Let { span, value }
+        } else {
+            Entry::Pair { key, value }
         })
     }
 
@@ -868,21 +1139,15 @@ impl<'s> Parser<'s> {
         let start = self.pos;
         self.pos += 1;
         let mut items = Vec::new();
-        loop {
-            self.skip_ws_flow();
-            match self.peek() {
-                None => return Err(self.err(start, "닫는 ] 가 없습니다")),
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ if self.starts("...") => {
-                    self.pos += 3;
-                    items.push(Item::Spread(self.value()?));
-                }
-                _ => items.push(Item::Value(self.value()?)),
-            }
-        }
+        self.flow_items(start, b']', |p| {
+            items.push(if p.starts("...") {
+                p.pos += 3;
+                Item::Spread(p.value()?)
+            } else {
+                Item::Value(p.value()?)
+            });
+            Ok(())
+        })?;
         Ok(Node {
             kind: NodeKind::List(items),
             span: self.span_from(start),
@@ -939,9 +1204,10 @@ impl<'s> Parser<'s> {
             if self.peek() == Some(b')') {
                 return Err(self.err(self.pos, format!("({head} …) 안이 비어 있습니다")));
             }
+            self.depth += 1;
             let e = self.infix(0)?;
-            self.skip_ws_flow();
-            self.expect(b')', "연산자나 ')' 가 와야 합니다")?;
+            self.close_infix()?;
+            self.depth -= 1;
             let span = self.span_from(start);
             return Ok(if head == "calc" {
                 Node { kind: e.kind, span }
@@ -955,6 +1221,9 @@ impl<'s> Parser<'s> {
                 }
             });
         }
+        if head == "match" {
+            return self.match_expr(start);
+        }
         let args = self.call_args(start)?;
         Ok(Node {
             kind: NodeKind::Call { head, args },
@@ -962,20 +1231,123 @@ impl<'s> Parser<'s> {
         })
     }
 
+    /// `(match` 다음: `값 패턴 -> 식 … else -> 식)`
+    fn match_expr(&mut self, start: usize) -> R<Node> {
+        self.skip_ws_flow();
+        if self.peek() == Some(b')') {
+            return Err(self.err(start, "사용법: (match 값 패턴 -> 식 … else -> 식)"));
+        }
+        self.depth += 1;
+        let value = Box::new(self.value()?);
+        self.depth -= 1;
+        let mut arms: Vec<Arm> = Vec::new();
+        let mut seen = HashSet::new();
+        self.flow_items(start, b')', |p| {
+            let at = p.pos;
+            if arms.last().is_some_and(|a| a.pattern.is_none()) {
+                p.soft(p.err(at, "else 는 마지막 갈래여야 합니다"))?;
+            }
+            let pattern = if p.peek_word() == "else" {
+                p.ident();
+                None
+            } else {
+                let s = p.pattern()?;
+                if p.pos == at {
+                    return Err(p.err(at, "갈래가 와야 합니다: 패턴 -> 식"));
+                }
+                Some(s)
+            };
+            for s in pattern.iter().flat_map(|s| match &s.kind {
+                SchemaKind::Union(all) => &all[..],
+                _ => std::slice::from_ref(s),
+            }) {
+                if let SchemaKind::Literal(l) = &s.kind {
+                    if !seen.insert(l.to_string()) {
+                        p.soft(p.err(s.span.start, format!("{l} 갈래가 이미 있습니다")))?;
+                    }
+                }
+            }
+            p.skip_ws_flow();
+            let body = if !p.starts("->") {
+                let e = p.err(p.pos, "-> 가 와야 합니다: 패턴 -> 식");
+                Some(p.soft_node(at, e)?)
+            } else {
+                p.pos += 2;
+                p.skip_ws_flow();
+                if p.peek() == Some(b'!') {
+                    p.pos += 1;
+                    None
+                } else {
+                    Some(p.value()?)
+                }
+            };
+            arms.push(Arm { pattern, body });
+            Ok(())
+        })?;
+        if arms.is_empty() {
+            self.soft(self.err(start, "match 에는 갈래가 하나 이상 있어야 합니다"))?;
+        }
+        Ok(Node {
+            kind: NodeKind::Match { value, arms },
+            span: self.span_from(start),
+        })
+    }
+
+    /// 함수 자리에 쓴 연산자: `(fold + 0 @xs)` 의 `+`
+    fn operator_value(&mut self) -> Option<Node> {
+        let start = self.pos;
+        let op = self.op_symbol()?;
+        let alone = matches!(
+            self.peek(),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r' | b',' | b')' | b'#')
+        );
+        if !alone {
+            self.pos = start;
+            return None;
+        }
+        Some(Node {
+            kind: NodeKind::Var {
+                name: op.to_string(),
+                path: Vec::new(),
+            },
+            span: self.span_from(start),
+        })
+    }
+
     /// 닫는 `)` 까지의 인자들
     fn call_args(&mut self, start: usize) -> R<Vec<Node>> {
         let mut args = Vec::new();
-        loop {
+        self.flow_items(start, b')', |p| {
+            args.push(match p.operator_value() {
+                Some(op) => op,
+                None => p.value()?,
+            });
+            Ok(())
+        })?;
+        Ok(args)
+    }
+
+    /// 중위식을 닫는 `)`
+    fn close_infix(&mut self) -> R<()> {
+        self.skip_ws_flow();
+        if self.peek() == Some(b')') {
+            self.pos += 1;
+            return Ok(());
+        }
+        self.soft(self.err(self.pos, "연산자나 ')' 가 와야 합니다"))?;
+        // 복구: 남은 내용을 건너뛰고 닫는 괄호를 찾는다
+        while !self.flow_eof() && !matches!(self.peek(), Some(b')' | b']' | b'}')) {
+            let at = self.pos;
+            self.skip_bad(at);
             self.skip_ws_flow();
-            match self.peek() {
-                None => return Err(self.err(start, "닫는 ) 가 없습니다")),
-                Some(b')') => {
-                    self.pos += 1;
-                    return Ok(args);
-                }
-                _ => args.push(self.value()?),
+            if self.pos == at {
+                self.pos += self.src[at..].chars().next().map_or(0, char::len_utf8);
             }
         }
+        if self.peek() == Some(b')') {
+            self.pos += 1;
+        }
+        Ok(())
     }
 
     fn peek_infix_op(&self) -> Option<(&'static str, usize)> {
@@ -1005,6 +1377,9 @@ impl<'s> Parser<'s> {
     fn infix(&mut self, min_bp: u8) -> R<Node> {
         self.skip_ws_flow();
         let start = self.pos;
+        if self.lenient() && self.flow_eof() {
+            return self.soft_node(start, self.err(start, "피연산자가 와야 합니다"));
+        }
         let mut lhs = match self.peek() {
             Some(b'-') => {
                 self.pos += 1;
@@ -1019,11 +1394,13 @@ impl<'s> Parser<'s> {
                     let r = self.infix(NOT_BP)?;
                     Self::call("not", vec![r], self.span_from(start))
                 }
-                "and" | "or" => return Err(self.err(self.pos, "피연산자가 와야 합니다")),
+                "and" | "or" => {
+                    self.soft_node(start, self.err(self.pos, "피연산자가 와야 합니다"))?
+                }
                 _ => self.value()?,
             },
             Some(b'+' | b'*' | b'/' | b'=' | b'!' | b'<' | b'>' | b')') | None => {
-                return Err(self.err(self.pos, "피연산자가 와야 합니다"))
+                self.soft_node(start, self.err(self.pos, "피연산자가 와야 합니다"))?
             }
             _ => self.value()?,
         };
@@ -1046,6 +1423,30 @@ impl<'s> Parser<'s> {
             lhs = Self::call(op, vec![lhs, rhs], span);
         }
         Ok(lhs)
+    }
+
+    /// `(fold + 0 @xs)` 처럼 연산자를 함수로 넘기는 호출인지 (읽지 않고 확인).
+    /// 묶음 `(fold + 0)` 이면 값 하나로 끝난다.
+    fn is_operator_call(&mut self) -> bool {
+        let save = self.pos;
+        let r = self.probe(|p| {
+            p.pos += 1;
+            p.skip_ws_flow();
+            let at = p.pos;
+            if !LIST_HEADS.contains(&p.ident()) {
+                return false;
+            }
+            p.skip_ws_flow();
+            if p.peek_infix_op().is_none() {
+                return false;
+            }
+            p.pos = at;
+            let _ = p.infix(0);
+            p.skip_ws_flow();
+            !matches!(p.peek(), None | Some(b')'))
+        });
+        self.pos = save;
+        r
     }
 
     /// 중위식 안의 `(`: 묶음 괄호 `(a + b)` 인지 함수 호출 `(get x "k")` 인지 판단한다.
@@ -1084,13 +1485,15 @@ impl<'s> Parser<'s> {
             _ => false,
         };
         self.pos = save;
-        if is_call {
+        // (fold + 0 @xs): 묶음으로는 읽을 수 없고 함수 이름으로 시작하면 호출이다
+        if is_call || self.is_operator_call() {
             return self.sexpr();
         }
         self.pos += 1;
+        self.depth += 1;
         let e = self.infix(0)?;
-        self.skip_ws_flow();
-        self.expect(b')', "연산자나 ')' 가 와야 합니다")?;
+        self.close_infix()?;
+        self.depth -= 1;
         Ok(e)
     }
 }

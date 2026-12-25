@@ -38,7 +38,7 @@ loot: (for id in (keys @units)
 - **따옴표 없는 문자열이 없다.** `position: top` 은 오류다 (`"top"` 으로 써야 한다).
   YAML 처럼 `no` 가 false 로, `#7C5CFF` 가 주석으로, `0755` 가 8진수로 조용히 바뀌는 일이 없다.
 - **참조**: 문서 안의 다른 값을 `@a.b` (절대), `@.x` (같은 맵), `@..x` (한 단계 위) 로, 레이블을 붙인 다른 문서의 값을 `@@레이블.a.b` 로 가리킨다.
-- **식**: `(함수 인자…)` 형태. 조건 `if` `when`, 반복 `for`, 지역 변수 `let`, 중위 수식 `(calc a + b * 2)`.
+- **식**: `(함수 인자…)` 형태. 조건 `if` `when` `match`, 반복 `for`, 함수 도구 `map` `filter` `fold`, 지역 변수 `let`, 중위 수식 `(calc a + b * 2)`.
 - **계산은 실수**로 하고, 정수는 `(int …)` `(div a b)` `(round x)` 처럼 명시해서 만든다.
 - **구조 생성**: `...` 펼치기(템플릿 상속), 조건이 거짓이면 키·항목이 빠지는 `when`, 계산된 키.
 - **순수·지연 평가**: 입출력과 상태가 없고, 키 순서와 무관하며, 순환 참조는 경로와 함께 오류로 알려 준다.
@@ -66,13 +66,15 @@ YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML
 | `(f a b)` | 함수 호출 |
 | `(calc a + b)`, `(int …)`, `(bool …)` | 중위 수식 (`(int …)` 등은 결과를 그 타입으로) |
 | `(let [x 1] …)`, `(if c a b)`, `(when c v)`, `(for x in xs …)`, `(default $p v)` | 특수 형식 |
+| `(match @a "x" \| "y" -> 1 null -> ! else -> 2)` | 처음 맞는 갈래. 패턴은 `$$` 의 타입과 같고, `!` 는 키·항목을 뺀다 |
+| `(map f xs)`, `(filter f xs)`, `(fold + 0 xs)` | 함수로 리스트 다루기. 내장 함수는 이름으로 넘긴다 |
 | `(fn [x] …)`, `(@_f 1)` | 함수 정의와 호출 |
 | `(import "a.daun")` | 다른 파일의 문서 |
 | `...식`, `(식): 값` | 펼치기, 계산된 키 |
 | `$$:`, `$$이름:` | 스키마 단언 블록 |
 
 내장 함수: `+ - * /`, `== != < <= > >=`, `and or not`, `div mod floor ceil round min max abs`,
-`len range keys get concat merge fmt`.
+`len range keys get concat merge fmt`, `map filter fold flatmap`.
 
 자세한 규칙은 [SPEC.md](SPEC.md).
 
@@ -213,6 +215,8 @@ assert_eq!(bar.height, 32);
 | `parse(src)` + `Context::eval_parsed(src, &docs)` | 한 번 파싱해 두고 매개변수만 바꿔 여러 번 평가 |
 | `Context::eval_named(name, src)` / `eval_parsed_named` | 소스에 이름(경로)을 붙여 평가. 임포트 상대 경로의 기준이고 오류에 이름이 붙는다 |
 | `Context::eval_patched((name, src), &[(name, src)…])` | 원본 위에 패치들을 차례로 겹쳐 평가 |
+| `Context::check(name, src)` | 오류를 모두 모으는 검사 (에디터용). 앱이 넣는 값이 없어도 계산할 수 있는 곳은 검사한다 |
+| `parse_lenient(src)` | 오류가 있어도 끝까지 읽은 구문 트리와 오류들 |
 | `Context::imports(name, src)` | 임포트하는 파일 목록 (다른 파일을 거친 것 포함). 파일 감시용 |
 | `Context::set_loader(f)` / `clear_cache()` | 임포트 파일 읽는 방법 (기본: 파일 시스템) / 읽어 둔 파일 비우기 |
 | `Value::pointer("a.b.0")` | 결과 탐색 |
@@ -225,6 +229,30 @@ theme.daun:3:5: 순환 참조입니다
 ```
 
 기능 플래그: `serde` (기본). 끄면 의존성이 없다.
+
+## 에디터 지원
+
+언어 서버 `daun-lsp` 와 Zed 확장이 있다.
+
+- 오류 표시: 문법, 없는 키와 레이블, 순환 참조, 임포트 실패, `$$` 단언 위반, `match` 에서 빠진 갈래. 앱이 넣는 `$이름` 과 함수는 값이 없어도 오류가 아니다.
+- 자동완성: `$theme.` 의 필드, `@` 의 키와 레이블, 단언된 키와 허용된 값, 함수, 임포트할 파일. 앱이 넣는 값은 `$$` 블록에 적은 타입으로 완성한다.
+- 정의로 이동: 경로의 칸마다 그 키로 간다. 앱이 넣는 값은 단언한 자리로 간다. 타입 정의로 이동하면 항상 단언한 자리로 간다.
+- 참조 찾기(작업 폴더 전체), 타입과 계산된 값 보기, 문서 개요, 색 구분.
+
+패치 파일은 원본을 알 수 없으므로 문법만 검사한다.
+
+설치 (Nix 개발 셸 사용):
+
+```sh
+nix develop -c cargo build --release -p daun-lsp   # target/release/daun-lsp
+nix develop -c editors/build-zed.sh --install      # Zed 확장 설치
+```
+
+확장은 PATH 에서 `daun-lsp` 를 찾는다. 다른 곳에 두었으면 Zed 설정에 경로를 적는다.
+
+```json
+{ "lsp": { "daun-lsp": { "binary": { "path": "/경로/daun-lsp" } } } }
+```
 
 ## 상태
 

@@ -70,6 +70,8 @@ impl Parser<'_> {
             self.measure_indent()?
         };
         if ind <= indent {
+            // 복구할 때 이 줄부터 다시 읽도록 줄 처음으로 돌아간다
+            self.pos -= ind;
             return Err(self.err(key_at, "스키마가 없습니다"));
         }
         Ok(ind)
@@ -83,7 +85,14 @@ impl Parser<'_> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         loop {
-            out.push(self.schema_entry(place, &mut seen)?);
+            let at = self.pos;
+            match self.schema_entry(place, &mut seen) {
+                Ok(e) => out.push(e),
+                Err(e) => {
+                    self.soft(e)?;
+                    self.skip_entry(indent, at);
+                }
+            }
             if !self.next_line_in_block(indent)? {
                 return Ok(out);
             }
@@ -96,17 +105,11 @@ impl Parser<'_> {
         let place = Place { top, indent: None };
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        loop {
-            self.skip_ws_flow();
-            match self.peek() {
-                None => return Err(self.err(start, "닫는 } 가 없습니다")),
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                _ => out.push(self.schema_entry(place, &mut seen)?),
-            }
-        }
+        self.flow_items(start, b'}', |p| {
+            out.push(p.schema_entry(place, &mut seen)?);
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     fn schema_entry(&mut self, place: Place, seen: &mut HashSet<String>) -> R<SchemaEntry> {
@@ -274,7 +277,9 @@ impl Parser<'_> {
             "for" if in_merge => {
                 let usage =
                     "사용법: (for 이름 in 리스트 { … }) 또는 (for 이름 in 리스트 where 조건 { … })";
+                let at = self.pos;
                 let var = self.ident().to_string();
+                let var_span = self.span_from(at);
                 self.skip_ws_flow();
                 if var.is_empty() || var == "self" || self.ident() != "in" {
                     return Err(self.err(start, usage));
@@ -293,6 +298,7 @@ impl Parser<'_> {
                 };
                 SchemaSpread::For {
                     var,
+                    var_span,
                     list,
                     cond,
                     body: Box::new(self.schema_spread(top, false)?),
@@ -387,25 +393,41 @@ impl Parser<'_> {
             Some(b'{') => SchemaKind::Map(self.schema_flow_map(false)?),
             Some(b'[') => SchemaKind::List(Box::new(self.schema_list()?)),
             Some(b'(') => self.schema_paren()?,
-            Some(b'"') => SchemaKind::Literal(self.string()?),
+            Some(b'"') => SchemaKind::Literal(Literal::Str(self.string()?)),
+            Some(c)
+                if c.is_ascii_digit()
+                    || c == b'-' && self.peek_n(1).is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                SchemaKind::Literal(match self.number()? {
+                    NodeKind::Int(i) => Literal::Int(i),
+                    NodeKind::Float(x) => Literal::Float(x),
+                    _ => unreachable!("숫자는 정수나 실수다"),
+                })
+            }
             Some(c) if is_ident_start(c) => {
                 let w = self.ident();
-                if w == "fn" {
+                if w == "true" || w == "false" {
+                    SchemaKind::Literal(Literal::Bool(w == "true"))
+                } else if w == "fn" {
                     self.schema_fn(start, flow)?
                 } else if let Some(t) = BasicType::ALL.into_iter().find(|t| t.name() == w) {
                     SchemaKind::Type(t)
                 } else {
                     let known = BasicType::ALL.map(BasicType::name).join(", ");
-                    return Err(self.err(
+                    self.soft(self.err(
                         start,
                         format!("알 수 없는 타입 '{w}' 입니다 (타입: {known}, fn(…) -> …). 문자열 값이면 따옴표로 감싸세요: \"{w}\""),
-                    ));
+                    ))?;
+                    SchemaKind::Invalid
                 }
             }
             Some(b'@' | b'$') => {
                 return Err(self.err(start, "스키마 자리에는 참조를 쓸 수 없습니다"))
             }
-            _ => return Err(self.err(start, "타입이 와야 합니다")),
+            _ => {
+                self.soft(self.err(start, "타입이 와야 합니다"))?;
+                SchemaKind::Invalid
+            }
         };
         let mut node = SchemaNode {
             kind,
@@ -419,6 +441,25 @@ impl Parser<'_> {
             };
         }
         Ok(node)
+    }
+
+    /// `match` 의 패턴 하나 (`A | B` 포함)
+    pub(super) fn pattern(&mut self) -> R<SchemaNode> {
+        let start = self.pos;
+        let s = self.schema(true, false)?;
+        let all = match &s.kind {
+            SchemaKind::Union(all) => &all[..],
+            _ => std::slice::from_ref(&s),
+        };
+        if all.iter().any(|s| matches!(s.kind, SchemaKind::Fn(_))) {
+            self.soft(self.err(start, "함수 타입은 match 의 패턴으로 쓸 수 없습니다"))?;
+        }
+        let mut exprs = Vec::new();
+        schema_exprs(&s, &mut exprs);
+        if let Some(n) = exprs.first() {
+            self.soft(self.err(n.span.start, "match 의 패턴에는 식을 쓸 수 없습니다"))?;
+        }
+        Ok(s)
     }
 
     /// `[스키마]`
@@ -503,6 +544,9 @@ impl Parser<'_> {
                 }
                 _ => {
                     let t = self.schema(true, false)?;
+                    if self.pos == at {
+                        return Err(self.err(at, "인자 타입이나 ) 가 와야 합니다"));
+                    }
                     optional.as_mut().unwrap_or(&mut required).push(t);
                 }
             }

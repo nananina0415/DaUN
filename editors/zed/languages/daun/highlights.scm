@@ -1,0 +1,1 @@
+../../../tree-sitter-daun/queries/highlights.scm

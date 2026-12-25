@@ -8,6 +8,11 @@ repository = "https://github.com/nananina0415/DaUN"
 readme = "README.md"
 keywords = ["notation", "configuration", "declarative", "s-expression", "serde"]
 categories = ["config", "parser-implementations"]
+exclude = ["/crates", "/editors", "/flake.nix", "/flake.lock"]
+
+[workspace]
+members = ["crates/daun-lsp"]
+exclude = ["editors/zed"]
 
 [features]
 default = ["serde"]

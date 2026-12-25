@@ -81,6 +81,12 @@ fn imports_in(
                     walk(a, out, err)?;
                 }
             }
+            NodeKind::Match { value, arms } => {
+                walk(value, out, err)?;
+                for b in arms.iter().flat_map(|a| &a.body) {
+                    walk(b, out, err)?;
+                }
+            }
             NodeKind::Apply { func, args } => {
                 walk(func, out, err)?;
                 for a in args {

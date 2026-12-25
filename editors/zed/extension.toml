@@ -1,0 +1,16 @@
+id = "daun"
+name = "DaUN"
+version = "0.3.0"
+schema_version = 1
+authors = ["nananina"]
+description = "DaUN(.daun) 색칠과 언어 서버"
+repository = "https://github.com/nananina0415/DaUN"
+
+[grammars.daun]
+repository = "https://github.com/nananina0415/DaUN"
+rev = "main"
+path = "editors/tree-sitter-daun"
+
+[language_servers.daun-lsp]
+name = "daun-lsp"
+languages = ["DaUN"]

@@ -1,0 +1,11 @@
+{
+  "grammars": [
+    { "name": "daun", "scope": "source.daun", "path": ".", "file-types": ["daun"], "highlights": "queries/highlights.scm" }
+  ],
+  "metadata": {
+    "version": "0.3.0",
+    "license": "Apache-2.0",
+    "description": "DaUN 색칠용 tree-sitter 문법",
+    "links": { "repository": "https://github.com/nananina0415/DaUN" }
+  }
+}

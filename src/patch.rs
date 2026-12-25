@@ -221,6 +221,9 @@ fn any_node(n: &Node, f: &dyn Fn(&Node) -> bool) -> bool {
         }),
         NodeKind::Call { args, .. } => args.iter().any(|a| any_node(a, f)),
         NodeKind::Apply { func, args } => any_node(func, f) || args.iter().any(|a| any_node(a, f)),
+        NodeKind::Match { value, arms } => {
+            any_node(value, f) || arms.iter().flat_map(|a| &a.body).any(|a| any_node(a, f))
+        }
         _ => false,
     }
 }
@@ -276,6 +279,12 @@ fn reject_marks(n: &Node, files: &Files) -> R<()> {
         NodeKind::Call { args, .. } => {
             for a in args {
                 reject_marks(a, files)?;
+            }
+        }
+        NodeKind::Match { value, arms } => {
+            reject_marks(value, files)?;
+            for b in arms.iter().flat_map(|a| &a.body) {
+                reject_marks(b, files)?;
             }
         }
         NodeKind::Apply { func, args } => {

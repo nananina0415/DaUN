@@ -56,8 +56,24 @@ pub enum NodeKind {
         func: Box<Node>,
         args: Vec<Node>,
     },
+    /// `(match 값 패턴 -> 식 … else -> 식)`. 위에서부터 처음 맞는 갈래를 쓴다.
+    Match {
+        value: Box<Node>,
+        arms: Vec<Arm>,
+    },
     /// 패치가 원본 위에 덮은 값 (패치를 적용한 결과에만 나온다)
     Patched(Box<Patch>),
+    /// 읽지 못한 값 (`parse_lenient` 결과에만 나온다)
+    Invalid,
+}
+
+/// `match` 의 갈래 하나
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arm {
+    /// `None` 이면 `else`. 조건식이 없는 스키마만 올 수 있다.
+    pub pattern: Option<SchemaNode>,
+    /// `None` 이면 `!` (`nothing`)
+    pub body: Option<Node>,
 }
 
 /// 패치가 덮은 값 하나
@@ -154,6 +170,10 @@ pub enum Key {
 pub struct Document {
     /// `--- tokens` 의 `tokens`. `_` 로 시작하면 참조만 되고 결과에서는 빠진다.
     pub label: Option<String>,
+    /// 레이블 자리. 레이블이 없으면 `None`.
+    pub label_span: Option<Span>,
+    /// 문서가 차지하는 범위 (`---` 줄은 빼고, 다음 `---` 앞까지)
+    pub span: Span,
     pub body: Node,
     /// 최상위의 `$$` 블록들 (스키마 단언). 데이터가 아니므로 `body` 에는 들어가지 않는다.
     pub schemas: Vec<SchemaBlock>,
@@ -208,6 +228,7 @@ pub enum SchemaSpread {
     /// `(merge …)` 안의 `(for 이름 in 리스트 where 조건 { … })`
     For {
         var: String,
+        var_span: Span,
         list: Node,
         cond: Option<Node>,
         body: Box<SchemaSpread>,
@@ -216,7 +237,7 @@ pub enum SchemaSpread {
 
 impl SchemaBlock {
     /// 스키마 안에 쓴 식들 (조건, 리스트, 계산된 키, 임포트)
-    pub(crate) fn exprs(&self) -> Vec<&Node> {
+    pub fn exprs(&self) -> Vec<&Node> {
         let mut out = Vec::new();
         entry_exprs(&self.entries, &mut out);
         out
@@ -262,9 +283,12 @@ fn spread_exprs<'a>(s: &'a SchemaSpread, out: &mut Vec<&'a Node>) {
     }
 }
 
-fn schema_exprs<'a>(s: &'a SchemaNode, out: &mut Vec<&'a Node>) {
+pub(crate) fn schema_exprs<'a>(s: &'a SchemaNode, out: &mut Vec<&'a Node>) {
     match &s.kind {
-        SchemaKind::Type(_) | SchemaKind::Literal(_) | SchemaKind::Nothing => {}
+        SchemaKind::Type(_)
+        | SchemaKind::Literal(_)
+        | SchemaKind::Nothing
+        | SchemaKind::Invalid => {}
         SchemaKind::Map(e) => entry_exprs(e, out),
         SchemaKind::List(a) | SchemaKind::Nullable(a) => schema_exprs(a, out),
         SchemaKind::Union(all) => all.iter().for_each(|a| schema_exprs(a, out)),
@@ -295,18 +319,40 @@ pub struct SchemaNode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchemaKind {
     Type(BasicType),
-    /// `"row"`: 바로 그 문자열
-    Literal(String),
+    /// `"row"`, `3`, `true`: 바로 그 값
+    Literal(Literal),
     Map(Vec<SchemaEntry>),
     List(Box<SchemaNode>),
     /// `스키마?`
     Nullable(Box<SchemaNode>),
     Union(Vec<SchemaNode>),
     Fn(Box<SchemaFn>),
+    /// 읽지 못한 스키마 (`parse_lenient` 결과에만 나온다)
+    Invalid,
     /// `!`: 함수 결과가 `nothing` 일 수 있다 (함수의 결과 타입에만 나온다)
     Nothing,
     When(Node, Box<SchemaNode>),
     If(Node, Box<SchemaNode>, Box<SchemaNode>),
+}
+
+/// 스키마에 적은 값. `null` 은 `BasicType::Null` 이다.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+impl std::fmt::Display for Literal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Literal::Bool(b) => write!(f, "{b}"),
+            Literal::Int(i) => write!(f, "{i}"),
+            Literal::Float(x) => write!(f, "{x:?}"),
+            Literal::Str(s) => write!(f, "{s:?}"),
+        }
+    }
 }
 
 /// `fn(필수; 선택, ...[나머지]) -> 결과`

@@ -17,6 +17,7 @@ use std::path::Path;
 #[cfg(feature = "serde")]
 pub use de::DeError;
 pub use error::Error;
+pub use eval::Checked;
 pub use value::Value;
 
 /// 호스트 함수: 계산이 끝난 인자들을 받아 값을 돌려준다. 오류는 메시지 문자열.
@@ -198,6 +199,37 @@ impl Context {
         eval::eval_files(self, &files, &set.edges)
     }
 
+    /// 오류를 모두 모은다 (에디터용). 첫 오류에서 멈추지 않는다.
+    ///
+    /// 환경에 없는 플레이스홀더와 호스트 함수는 앱이 넣을 것으로 보고, 그 값이 필요한 계산은 오류 없이 건너뛴다.
+    /// 호스트 함수에 단언이 있으면 인자는 검사한다.
+    pub fn check(&self, name: &str, src: &str) -> Checked {
+        let failed = |errors| Checked {
+            errors,
+            values: Vec::new(),
+        };
+        let (docs, errors) = parse_lenient(src);
+        if !errors.is_empty() {
+            return failed(errors.into_iter().map(|e| e.with_file(name)).collect());
+        }
+        let names = [Some(name.to_string())];
+        let set = match import::load_all(self, &names, &[src], &docs) {
+            Ok(s) => s,
+            Err(e) => return failed(vec![e]),
+        };
+        let mut files = vec![eval::File {
+            name: Some(name),
+            src,
+            docs: &docs,
+        }];
+        files.extend(set.loaded.iter().map(|l| eval::File {
+            name: Some(&l.name),
+            src: &l.src,
+            docs: &l.docs,
+        }));
+        eval::check_files(self, &files, &set.edges)
+    }
+
     /// 문서가 정확히 하나인 소스를 평가한다.
     pub fn eval_one(&self, src: &str) -> Result<Value, Error> {
         let mut docs = self.eval(src)?;
@@ -235,6 +267,25 @@ impl Context {
 /// 구문 트리만 만든다 (평가하지 않음). 문서마다 레이블과 내용 하나.
 pub fn parse(src: &str) -> Result<Vec<ast::Document>, Error> {
     parser::Parser::new(src).parse_file()
+}
+
+/// 오류가 있어도 끝까지 읽는다 (에디터용). 오류가 없으면 `parse` 와 같다.
+/// 읽지 못한 값은 `NodeKind::Invalid` 이고, 오류는 나온 자리마다 하나씩 모은다.
+pub fn parse_lenient(src: &str) -> (Vec<ast::Document>, Vec<Error>) {
+    match parse(src) {
+        Ok(docs) => (docs, Vec::new()),
+        Err(_) => parser::Parser::new(src).parse_lenient(),
+    }
+}
+
+/// 임포트에 쓴 경로 `path` 를 임포트하는 파일 `base` 기준으로 푼다.
+pub fn resolve_import(base: Option<&str>, path: &str) -> String {
+    import::resolve(base, path)
+}
+
+/// 패치 파일의 구문 트리. 키 앞 표시(`+ = !`)와 `self`, `let:` 블록을 쓸 수 있다.
+pub fn parse_patch(src: &str) -> Result<Vec<ast::Document>, Error> {
+    parser::Parser::patch(src, 0).parse_file()
 }
 
 /// 기본 환경(플레이스홀더·호스트 함수 없음)으로 모든 문서를 평가한다.
