@@ -4,6 +4,7 @@
 //! - 계산 중인 값을 다시 요청하면 순환 참조 오류.
 //! - 직접 쓴 키가 항상 펼친(`...`) 키보다 우선한다. 펼친 것끼리는 뒤가 우선.
 //! - 함수는 정의한 자리의 이름·맵·문서를 기억한다. 같은 함수가 호출 중에 다시 불리면(재귀) 오류.
+//! - `$$` 블록의 스키마 단언은 `schema` 모듈이 검사한다.
 //! - 여러 파일(원본, 패치, 임포트)을 함께 평가한다. 위치(Span)의 파일 번호로 오류 위치를 찾는다.
 
 use std::cell::{Cell, RefCell};
@@ -15,6 +16,8 @@ use crate::ast::*;
 use crate::error::Error;
 use crate::value::Value;
 use crate::Context;
+
+mod schema;
 
 type R<T> = Result<T, Error>;
 
@@ -34,6 +37,7 @@ enum Val<'a> {
 }
 
 /// 사용자 함수: 정의한 자리의 환경을 기억한다.
+#[derive(Clone)]
 struct Closure<'a> {
     /// 오류 표시용 이름 (정의한 키 경로)
     name: String,
@@ -44,6 +48,8 @@ struct Closure<'a> {
     env: Env<'a>,
     cur: Option<Rc<Obj<'a>>>,
     doc: usize,
+    /// 이 함수에 걸린 단언들. 부를 때마다 모두 검사한다.
+    contracts: Vec<schema::Contract>,
 }
 
 /// 지금 호출 중인 함수들 (재귀 확인용). 안쪽 호출이 앞.
@@ -68,7 +74,7 @@ enum State<T> {
 
 #[derive(Clone)]
 enum Dyn<'a> {
-    /// 펼친 맵 (`none` 을 펼치면 None)
+    /// 펼친 맵 (`nothing` 을 펼치면 None)
     Spread(Option<MapRef<'a>>),
     /// 계산된 키
     Key(Rc<str>),
@@ -88,6 +94,10 @@ struct Obj<'a> {
     hidden: HashMap<&'a str, Span>,
     vals: RefCell<Vec<State<Val<'a>>>>,
     dyns: RefCell<Vec<State<Dyn<'a>>>>,
+    /// 이 맵 안의 함수에 걸 단언: (이 맵부터의 경로, 타입)
+    limits: RefCell<Vec<(Vec<Seg>, Rc<schema::Ty>)>>,
+    /// 단언을 건 함수가 들어 있는 값
+    limited: RefCell<HashMap<String, Val<'a>>>,
 }
 
 type Env<'a> = Option<Rc<Bind<'a>>>;
@@ -133,7 +143,7 @@ fn tname(v: &Val) -> &'static str {
         Val::Str(_) => "str",
         Val::List(_) => "list",
         Val::Map(_) => "map",
-        Val::None => "none",
+        Val::None => "nothing",
         Val::Fn(_) => "fn",
     }
 }
@@ -144,7 +154,7 @@ fn shape_name(v: &Val) -> &'static str {
         Val::Map(_) => "맵",
         Val::List(_) => "리스트",
         Val::Fn(_) => "함수",
-        Val::None => "none",
+        Val::None => "nothing",
         _ => "값",
     }
 }
@@ -201,6 +211,9 @@ pub(crate) fn eval_files<'a>(
                 label: d.label.as_deref(),
                 file: f,
                 root: RefCell::new(State::Todo),
+                schemas: &d.schemas,
+                asserts: RefCell::new(schema::Asserts::default()),
+                checked: Cell::new(false),
             });
         }
         file_docs.push(first..docs.len());
@@ -216,7 +229,9 @@ pub(crate) fn eval_files<'a>(
         calls: RefCell::new(None),
         stack: RefCell::new(Vec::new()),
         objs: RefCell::new(Vec::new()),
+        scopes: files.iter().map(|_| RefCell::new(None)).collect(),
     };
+    ev.check_params(0)?;
     let mut out = Vec::new();
     for i in ev.file_docs[0].clone() {
         let d = &files[0].docs[i];
@@ -225,8 +240,10 @@ pub(crate) fn eval_files<'a>(
             continue;
         }
         let v = ev.doc_root(i, d.body.span)?;
+        ev.check_doc(i)?;
         out.push((d.label.clone(), ev.to_value(&v)?));
     }
+    ev.check_used_docs()?;
     Ok(out)
 }
 
@@ -237,6 +254,10 @@ struct DocSlot<'a> {
     file: usize,
     /// 최상위 값 (맵이면 지연 맵)
     root: RefCell<State<Val<'a>>>,
+    schemas: &'a [SchemaBlock],
+    asserts: RefCell<schema::Asserts>,
+    /// 단언을 검사했는지
+    checked: Cell<bool>,
 }
 
 struct Ev<'a, 'c> {
@@ -258,6 +279,8 @@ struct Ev<'a, 'c> {
     stack: RefCell<Vec<String>>,
     /// 만든 맵 전부. 끝나면 캐시를 비워 Rc 순환을 끊는다.
     objs: RefCell<Vec<Rc<Obj<'a>>>>,
+    /// 파일 번호 → 파일 전체에 유효한 단언 (플레이스홀더, 호스트 함수)
+    scopes: Vec<RefCell<Option<Rc<schema::FileScope>>>>,
 }
 
 impl Drop for Ev<'_, '_> {
@@ -268,6 +291,7 @@ impl Drop for Ev<'_, '_> {
         for o in self.objs.borrow().iter() {
             o.vals.borrow_mut().clear();
             o.dyns.borrow_mut().clear();
+            o.limited.borrow_mut().clear();
         }
     }
 }
@@ -333,6 +357,8 @@ impl<'a> Ev<'a, '_> {
             hidden,
             vals: RefCell::new((0..n).map(|_| State::Todo).collect()),
             dyns: RefCell::new((0..n).map(|_| State::Todo).collect()),
+            limits: RefCell::new(Vec::new()),
+            limited: RefCell::new(HashMap::new()),
         });
         self.objs.borrow_mut().push(o.clone());
         o
@@ -408,6 +434,14 @@ impl<'a> Ev<'a, '_> {
     }
 
     fn obj_get(&self, o: &Rc<Obj<'a>>, key: &str, span: Span) -> R<Option<Val<'a>>> {
+        let v = self.obj_get_raw(o, key, span)?;
+        match v {
+            Some(v) if !o.limits.borrow().is_empty() => self.limit(o, key, v).map(Some),
+            v => Ok(v),
+        }
+    }
+
+    fn obj_get_raw(&self, o: &Rc<Obj<'a>>, key: &str, span: Span) -> R<Option<Val<'a>>> {
         if let Some(&i) = o.literal.get(key) {
             return self.obj_val(o, i, key, span).map(Some);
         }
@@ -715,6 +749,10 @@ impl<'a> Ev<'a, '_> {
         self.cur_doc.set(prev);
         *self.calls.borrow_mut() = prev_calls;
         *slot.root.borrow_mut() = State::Done(v.clone());
+        if !slot.schemas.is_empty() {
+            self.doc_asserts(i)?;
+            self.set_limits(i);
+        }
         Ok(v)
     }
 
@@ -885,6 +923,7 @@ impl<'a> Ev<'a, '_> {
                     env: env.clone(),
                     cur: cur.clone(),
                     doc: cur.as_ref().map_or(self.cur_doc.get(), |o| o.doc),
+                    contracts: Vec::new(),
                 })));
             }
             "import" => return self.import(args, span),
@@ -981,7 +1020,11 @@ impl<'a> Ev<'a, '_> {
                 };
                 return match self.ctx.params.get(p) {
                     Some(v) => self.walk(from_value(v), path, args[0].span),
-                    None => self.eval(&args[1], env, cur),
+                    None => {
+                        let v = self.eval(&args[1], env, cur)?;
+                        self.check_default(p, path, &v, args[1].span, self.file_of(cur))?;
+                        Ok(v)
+                    }
                 };
             }
             "and" | "or" => {
@@ -1008,19 +1051,28 @@ impl<'a> Ev<'a, '_> {
             return Ok(v);
         }
         if let Some(f) = self.ctx.functions.get(head) {
+            let contract = self.host_contract(self.file_of(cur), head)?;
             let mut plain = Vec::with_capacity(vals.len());
             for (v, n) in vals.iter().zip(args) {
                 if matches!(v, Val::None) {
-                    return Err(self.err(n.span, "값 없음(none)은 함수 인자로 쓸 수 없습니다"));
+                    return Err(self.err(n.span, "값 없음(nothing)은 함수 인자로 쓸 수 없습니다"));
                 }
                 if matches!(v, Val::Fn(_)) {
                     return Err(self.err(n.span, "DaUN 함수는 호스트 함수 인자로 쓸 수 없습니다"));
                 }
                 plain.push(self.to_value(v)?);
             }
-            return f(&plain)
+            let fits = match &contract {
+                Some(c) => self.check_args(c, head, &vals, span)?,
+                None => Vec::new(),
+            };
+            let v = f(&plain)
                 .map(|v| from_value(&v))
-                .map_err(|m| self.err(span, format!("{head}: {m}")));
+                .map_err(|m| self.err(span, format!("{head}: {m}")))?;
+            if contract.is_some() {
+                self.check_result(&fits, head, &v, span)?;
+            }
+            return Ok(v);
         }
         Err(self.err(span, format!("알 수 없는 함수 '{head}' 입니다")))
     }
@@ -1028,6 +1080,7 @@ impl<'a> Ev<'a, '_> {
     // ── 함수 ──────────────────────────────────────────────────
 
     fn apply(&self, f: &Rc<Closure<'a>>, vals: Vec<Val<'a>>, span: Span) -> R<Val<'a>> {
+        let mut vals = vals;
         if vals.len() != f.params.len() {
             return Err(self.err(
                 span,
@@ -1055,6 +1108,13 @@ impl<'a> Ev<'a, '_> {
             }
             c = &fr.next;
         }
+        // 단언마다 인자에 맞는 함수 타입들
+        let mut fits = Vec::with_capacity(f.contracts.len());
+        for c in &f.contracts {
+            let fit = self.check_args(c, &f.name, &vals, span)?;
+            vals = self.limit_args(&fit[0], vals)?;
+            fits.push(fit);
+        }
         let mut env = f.env.clone();
         for (p, v) in f.params.iter().zip(vals) {
             env = bind(&env, p, v);
@@ -1066,10 +1126,16 @@ impl<'a> Ev<'a, '_> {
         }));
         let prev_calls = self.calls.replace(frame);
         let prev_doc = self.cur_doc.replace(f.doc);
-        let v = self.eval(f.body, &env, &f.cur);
+        let mut v = self.eval(f.body, &env, &f.cur)?;
         self.cur_doc.set(prev_doc);
         *self.calls.borrow_mut() = prev_calls;
-        v
+        for fit in &fits {
+            let ty = self.check_result(fit, &f.name, &v, span)?;
+            if let Some(t) = &ty.result {
+                v = self.constrain(v, t)?;
+            }
+        }
+        Ok(v)
     }
 
     // ── 임포트 ────────────────────────────────────────────────
@@ -1101,6 +1167,12 @@ impl<'a> Ev<'a, '_> {
                 let NodeKind::Str(l) = &l.kind else {
                     return Err(self.err(l.span, "import 의 레이블은 문자열 리터럴이어야 합니다"));
                 };
+                if l.starts_with("$$") {
+                    return Err(self.err(
+                        span,
+                        "$$ 블록은 값이 아닙니다. $$ 블록 안에서 ...(import \"경로\" \"$$이름\") 로 가져오세요",
+                    ));
+                }
                 range
                     .clone()
                     .find(|&i| self.docs[i].label == Some(l.as_str()))

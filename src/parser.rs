@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use crate::ast::*;
 use crate::error::Error;
 
+mod schema;
+
 type R<T> = Result<T, Error>;
 
 /// 중위식 연산자 우선순위 (왼쪽, 오른쪽)
@@ -45,6 +47,10 @@ pub(crate) struct Parser<'s> {
     file: usize,
     /// 패치 파일: 키 앞 표시(`+ = !`)와 `self` 를 쓸 수 있다
     patch: bool,
+    /// 지금 문서에서 읽은 `$$` 블록들
+    schemas: Vec<SchemaBlock>,
+    /// 이미 나온 `$$` 블록 이름
+    schema_names: HashSet<String>,
 }
 
 impl<'s> Parser<'s> {
@@ -60,6 +66,8 @@ impl<'s> Parser<'s> {
             labels: HashSet::new(),
             file,
             patch: false,
+            schemas: Vec::new(),
+            schema_names: HashSet::new(),
         }
     }
 
@@ -227,7 +235,11 @@ impl<'s> Parser<'s> {
         }
         loop {
             let (body, more, next) = self.parse_document()?;
-            docs.push(Document { label, body });
+            docs.push(Document {
+                label,
+                body,
+                schemas: std::mem::take(&mut self.schemas),
+            });
             if !more {
                 return Ok(docs);
             }
@@ -307,7 +319,7 @@ impl<'s> Parser<'s> {
 
     /// `키:` / `"키":` / `(식):` / `...` 로 시작하는 줄인지 (읽지 않고 확인)
     fn is_map_entry_start(&mut self) -> bool {
-        if self.starts("...") {
+        if self.starts("...") || self.starts("$$") {
             return true;
         }
         let save = self.pos;
@@ -365,7 +377,9 @@ impl<'s> Parser<'s> {
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
         loop {
-            if self.starts("...") {
+            if self.starts("$$") {
+                self.schema_block(indent)?;
+            } else if self.starts("...") {
                 self.pos += 3;
                 let v = self.value()?;
                 self.end_line()?;
@@ -552,6 +566,7 @@ impl<'s> Parser<'s> {
                 Ok(Key::Name(k, self.span_from(start)))
             }
             Some(b'(') => Ok(Key::Computed(self.paren()?)),
+            Some(b'$') if self.starts("$$") => Err(self.err(self.pos, schema::TOP_ONLY)),
             _ => Err(self.err(self.pos, "키가 와야 합니다")),
         }
     }

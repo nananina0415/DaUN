@@ -127,6 +127,9 @@ fn imports_in(
     }
     for d in docs {
         walk(&d.body, out, err)?;
+        for n in d.schemas.iter().flat_map(SchemaBlock::exprs) {
+            walk(n, out, err)?;
+        }
     }
     Ok(())
 }

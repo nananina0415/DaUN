@@ -155,6 +155,202 @@ pub struct Document {
     /// `--- tokens` 의 `tokens`. `_` 로 시작하면 참조만 되고 결과에서는 빠진다.
     pub label: Option<String>,
     pub body: Node,
+    /// 최상위의 `$$` 블록들 (스키마 단언). 데이터가 아니므로 `body` 에는 들어가지 않는다.
+    pub schemas: Vec<SchemaBlock>,
+}
+
+/// `$$:` 또는 `$$이름:` 블록
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaBlock {
+    /// `$$types` 의 `types`. 다른 파일이 이 이름으로 임포트한다.
+    pub name: Option<String>,
+    pub entries: Vec<SchemaEntry>,
+    /// `$$이름` 자리
+    pub span: Span,
+}
+
+/// `$$` 블록이나 맵 스키마의 항목
+#[derive(Debug, Clone, PartialEq)]
+pub enum SchemaEntry {
+    Field {
+        key: SchemaKey,
+        /// `키?: 스키마`
+        optional: bool,
+        schema: SchemaNode,
+        /// 키 자리
+        span: Span,
+    },
+    /// `...식`
+    Spread(SchemaSpread),
+    /// 식 없는 `...`: 적지 않은 키도 허용 (맵 스키마에서만)
+    Open(Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SchemaKey {
+    /// `enemy.point`. 맵 스키마 안에서는 한 칸이다.
+    Path(Vec<Seg>),
+    /// `$theme`, `$theme.size`
+    Param { name: String, path: Vec<Seg> },
+    /// `(식): 스키마`. `$$` 블록 바로 아래에서는 문자열을 경로로 읽는다.
+    Computed(Node),
+}
+
+/// 펼칠 수 있는 스키마 항목들
+#[derive(Debug, Clone, PartialEq)]
+pub enum SchemaSpread {
+    Entries(Vec<SchemaEntry>),
+    /// `(import "경로" "$$이름")` 호출 노드
+    Import(Node),
+    When(Node, Box<SchemaSpread>),
+    If(Node, Box<SchemaSpread>, Box<SchemaSpread>),
+    Merge(Vec<SchemaSpread>),
+    /// `(merge …)` 안의 `(for 이름 in 리스트 where 조건 { … })`
+    For {
+        var: String,
+        list: Node,
+        cond: Option<Node>,
+        body: Box<SchemaSpread>,
+    },
+}
+
+impl SchemaBlock {
+    /// 스키마 안에 쓴 식들 (조건, 리스트, 계산된 키, 임포트)
+    pub(crate) fn exprs(&self) -> Vec<&Node> {
+        let mut out = Vec::new();
+        entry_exprs(&self.entries, &mut out);
+        out
+    }
+}
+
+fn entry_exprs<'a>(entries: &'a [SchemaEntry], out: &mut Vec<&'a Node>) {
+    for e in entries {
+        match e {
+            SchemaEntry::Field { key, schema, .. } => {
+                if let SchemaKey::Computed(n) = key {
+                    out.push(n);
+                }
+                schema_exprs(schema, out);
+            }
+            SchemaEntry::Spread(s) => spread_exprs(s, out),
+            SchemaEntry::Open(_) => {}
+        }
+    }
+}
+
+fn spread_exprs<'a>(s: &'a SchemaSpread, out: &mut Vec<&'a Node>) {
+    match s {
+        SchemaSpread::Entries(e) => entry_exprs(e, out),
+        SchemaSpread::Import(n) => out.push(n),
+        SchemaSpread::When(c, a) => {
+            out.push(c);
+            spread_exprs(a, out);
+        }
+        SchemaSpread::If(c, a, b) => {
+            out.push(c);
+            spread_exprs(a, out);
+            spread_exprs(b, out);
+        }
+        SchemaSpread::Merge(all) => all.iter().for_each(|s| spread_exprs(s, out)),
+        SchemaSpread::For {
+            list, cond, body, ..
+        } => {
+            out.push(list);
+            out.extend(cond);
+            spread_exprs(body, out);
+        }
+    }
+}
+
+fn schema_exprs<'a>(s: &'a SchemaNode, out: &mut Vec<&'a Node>) {
+    match &s.kind {
+        SchemaKind::Type(_) | SchemaKind::Literal(_) | SchemaKind::Nothing => {}
+        SchemaKind::Map(e) => entry_exprs(e, out),
+        SchemaKind::List(a) | SchemaKind::Nullable(a) => schema_exprs(a, out),
+        SchemaKind::Union(all) => all.iter().for_each(|a| schema_exprs(a, out)),
+        SchemaKind::Fn(f) => {
+            for a in f.required.iter().chain(&f.optional).chain(&f.rest) {
+                schema_exprs(a, out);
+            }
+            schema_exprs(&f.result, out);
+        }
+        SchemaKind::When(c, a) => {
+            out.push(c);
+            schema_exprs(a, out);
+        }
+        SchemaKind::If(c, a, b) => {
+            out.push(c);
+            schema_exprs(a, out);
+            schema_exprs(b, out);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaNode {
+    pub kind: SchemaKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SchemaKind {
+    Type(BasicType),
+    /// `"row"`: 바로 그 문자열
+    Literal(String),
+    Map(Vec<SchemaEntry>),
+    List(Box<SchemaNode>),
+    /// `스키마?`
+    Nullable(Box<SchemaNode>),
+    Union(Vec<SchemaNode>),
+    Fn(Box<SchemaFn>),
+    /// `!`: 함수 결과가 `nothing` 일 수 있다 (함수의 결과 타입에만 나온다)
+    Nothing,
+    When(Node, Box<SchemaNode>),
+    If(Node, Box<SchemaNode>, Box<SchemaNode>),
+}
+
+/// `fn(필수; 선택, ...[나머지]) -> 결과`
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaFn {
+    pub required: Vec<SchemaNode>,
+    pub optional: Vec<SchemaNode>,
+    pub rest: Option<SchemaNode>,
+    pub result: SchemaNode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasicType {
+    Null,
+    Bool,
+    Int,
+    Float,
+    Str,
+    List,
+    Map,
+}
+
+impl BasicType {
+    pub const ALL: [BasicType; 7] = [
+        BasicType::Null,
+        BasicType::Bool,
+        BasicType::Int,
+        BasicType::Float,
+        BasicType::Str,
+        BasicType::List,
+        BasicType::Map,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BasicType::Null => "null",
+            BasicType::Bool => "bool",
+            BasicType::Int => "int",
+            BasicType::Float => "float",
+            BasicType::Str => "str",
+            BasicType::List => "list",
+            BasicType::Map => "map",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,4 +1,4 @@
-/// 평가 결과. 비공개 키(`_`)와 `none` 은 이미 빠져 있다.
+/// 평가 결과. 비공개 키(`_`)와 `nothing` 은 이미 빠져 있다.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
