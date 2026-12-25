@@ -1,6 +1,6 @@
 id = "daun"
 name = "DaUN"
-version = "0.3.0"
+version = "0.4.0"
 schema_version = 1
 authors = ["nananina"]
 description = "DaUN(.daun) 색칠과 언어 서버"
