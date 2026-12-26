@@ -639,3 +639,40 @@ fn 문서의_let_예시() {
     assert_eq!(at(&v, "font.height"), &Value::Float(25.0));
     assert_eq!(at(&v, "pad.1"), &Value::Float(10.0));
 }
+
+#[test]
+fn 파일_시스템의_임포트는_바뀌면_다시_읽는다() {
+    let dir = std::env::temp_dir().join(format!("daun-stale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("lib.daun");
+    let main = dir.join("main.daun");
+    std::fs::write(&lib, src("v: 1")).unwrap();
+    std::fs::write(&main, src("x: (import \"lib.daun\")")).unwrap();
+    let ctx = Context::new();
+    assert_eq!(at(&ctx.eval_file(&main).unwrap()[0], "x.v"), &int(1));
+    assert_eq!(at(&ctx.eval_file(&main).unwrap()[0], "x.v"), &int(1));
+    std::fs::write(&lib, src("v: 22")).unwrap();
+    assert_eq!(at(&ctx.eval_file(&main).unwrap()[0], "x.v"), &int(22));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn 읽기_함수로_읽은_파일은_하나씩_비울_수_있다() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let files = Rc::new(RefCell::new(HashMap::from([
+        ("a.daun".to_string(), src("v: 1")),
+        ("b.daun".to_string(), src("v: 1")),
+    ])));
+    let f = files.clone();
+    let mut ctx = Context::new();
+    ctx.set_loader(move |p| f.borrow().get(p).cloned().ok_or_else(|| "없는 파일".into()));
+    let main = src("a: (import \"a.daun\")\nb: (import \"b.daun\")");
+    let run = |ctx: &Context| one(ctx.eval_named("m.daun", &main));
+    run(&ctx);
+    files.borrow_mut().insert("a.daun".into(), src("v: 2"));
+    files.borrow_mut().insert("b.daun".into(), src("v: 2"));
+    ctx.invalidate("a.daun");
+    let v = run(&ctx);
+    assert_eq!((at(&v, "a.v"), at(&v, "b.v")), (&int(2), &int(1)));
+}

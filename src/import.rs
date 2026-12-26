@@ -6,6 +6,7 @@
 //! - 순환 임포트(a → b → a)는 오류다.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::error::Error;
@@ -16,8 +17,8 @@ type R<T> = Result<T, Error>;
 /// 불러온 파일 하나
 pub(crate) struct Loaded {
     pub name: String,
-    pub src: String,
-    pub docs: Vec<Document>,
+    pub src: Rc<str>,
+    pub docs: Rc<Vec<Document>>,
 }
 
 /// 평가 단위의 파일들. 처음 `roots` 개는 호출한 쪽이 준 파일(원본, 패치), 그 뒤는 임포트한 파일.
@@ -197,7 +198,7 @@ fn at(names: &[Option<String>], srcs: &[&str], loaded: &[Loaded], span: Span, ms
         (names[span.file].clone(), srcs[span.file])
     } else {
         let l = &loaded[span.file - names.len()];
-        (Some(l.name.clone()), l.src.as_str())
+        (Some(l.name.clone()), &*l.src)
     };
     let e = Error::at(src, span.start, msg);
     match name {
@@ -249,8 +250,10 @@ fn visit(
                     )
                 })?;
                 let id = roots + set.loaded.len();
-                let docs = crate::parser::Parser::with_file(&src, id)
-                    .parse_file()
+                let docs = ctx
+                    .parsed(&target, id, |src| {
+                        crate::parser::Parser::with_file(src, id).parse_file()
+                    })
                     .map_err(|e| e.with_file(target.clone()))?;
                 set.loaded.push(Loaded {
                     name: target.clone(),

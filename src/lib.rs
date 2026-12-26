@@ -16,6 +16,8 @@ mod value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
+use std::time::SystemTime;
 
 /// 함수를 호스트 함수로 쓸 수 있게 하는 속성과, 타입의 모양을 만드는 `derive`
 #[cfg(feature = "derive")]
@@ -45,9 +47,9 @@ pub struct Context {
     pub(crate) functions: HashMap<String, Box<HostFn>>,
     loader: Option<Box<Loader>>,
     /// `@이름` 으로 임포트하는 모듈의 원문
-    modules: HashMap<String, String>,
-    /// 읽은 임포트 파일 (경로 → 원문)
-    cache: RefCell<HashMap<String, String>>,
+    modules: HashMap<String, Rc<str>>,
+    /// 읽은 임포트 파일 (풀린 경로 → 원문과 파싱 결과)
+    cache: RefCell<HashMap<String, Cached>>,
 }
 
 impl Context {
@@ -82,8 +84,9 @@ impl Context {
             let f = f.clone();
             self.register(f.name(), move |args| f.call(args));
         }
-        self.modules
-            .insert(format!("@{}", module.name()), module.source());
+        let name = format!("@{}", module.name());
+        self.cache.get_mut().remove(&name);
+        self.modules.insert(name, module.source().into());
         self
     }
 
@@ -98,28 +101,68 @@ impl Context {
         self
     }
 
-    /// 읽어 둔 임포트 파일을 비운다. 임포트한 파일이 바뀌었을 때 부른다.
+    /// 읽어 둔 임포트 파일을 모두 비운다.
+    ///
+    /// 기본 방식(파일 시스템)으로 읽은 파일은 쓸 때마다 수정 시각과 크기를 확인해 바뀌었으면 다시 읽으므로
+    /// 부르지 않아도 된다. `set_loader` 로 읽는 파일이 바뀌었을 때 부른다.
     pub fn clear_cache(&self) {
         self.cache.borrow_mut().clear();
     }
 
+    /// 읽어 둔 임포트 파일 하나를 비운다. `path` 는 풀린 경로다 (`imports` 가 돌려주는 것).
+    pub fn invalidate(&self, path: &str) {
+        self.cache.borrow_mut().remove(path);
+    }
+
     /// 임포트 파일 원문. 한 번 읽은 파일은 저장해 두고 다시 쓴다.
-    pub(crate) fn load(&self, path: &str) -> Result<String, String> {
-        if let Some(src) = self.modules.get(path) {
-            return Ok(src.clone());
+    /// 파일 시스템에서 읽은 파일은 수정 시각이나 크기가 바뀌었으면 다시 읽는다.
+    pub(crate) fn load(&self, path: &str) -> Result<Rc<str>, String> {
+        let from_disk = self.loader.is_none() && !self.modules.contains_key(path);
+        let fresh = |c: &Cached| !from_disk || c.stamp == stamp(path);
+        if let Some(c) = self.cache.borrow().get(path).filter(|c| fresh(c)) {
+            return Ok(c.src.clone());
         }
-        if let Some(src) = self.cache.borrow().get(path) {
-            return Ok(src.clone());
-        }
-        let src = match &self.loader {
-            Some(f) => f(path)?,
-            None if path.starts_with('@') => return Err("등록하지 않은 모듈입니다".into()),
-            None => std::fs::read_to_string(path).map_err(|e| e.to_string())?,
+        let src: Rc<str> = if let Some(src) = self.modules.get(path) {
+            src.clone()
+        } else {
+            match &self.loader {
+                Some(f) => f(path)?.into(),
+                None if path.starts_with('@') => return Err("등록하지 않은 모듈입니다".into()),
+                None => std::fs::read_to_string(path)
+                    .map_err(|e| e.to_string())?
+                    .into(),
+            }
         };
-        self.cache
-            .borrow_mut()
-            .insert(path.to_string(), src.clone());
+        let cached = Cached {
+            src: src.clone(),
+            stamp: if from_disk { stamp(path) } else { None },
+            parsed: HashMap::new(),
+        };
+        self.cache.borrow_mut().insert(path.to_string(), cached);
         Ok(src)
+    }
+
+    /// 읽어 둔 파일을 파일 번호 `file` 로 파싱한 결과. 없으면 `parse` 로 만들어 둔다.
+    /// 위치에 파일 번호가 들어가므로 번호마다 따로 둔다. `load` 로 읽은 뒤에 부른다.
+    pub(crate) fn parsed(
+        &self,
+        path: &str,
+        file: usize,
+        parse: impl FnOnce(&str) -> Result<Vec<ast::Document>, Error>,
+    ) -> Result<Rc<Vec<ast::Document>>, Error> {
+        let src = {
+            let cache = self.cache.borrow();
+            let c = cache.get(path).expect("load 로 읽은 파일");
+            if let Some(d) = c.parsed.get(&file) {
+                return Ok(d.clone());
+            }
+            c.src.clone()
+        };
+        let docs = Rc::new(parse(&src)?);
+        if let Some(c) = self.cache.borrow_mut().get_mut(path) {
+            c.parsed.insert(file, docs.clone());
+        }
+        Ok(docs)
     }
 
     /// 모든 문서(`---` 로 구분)를 평가한다. 레이블이 `_` 로 시작하는 문서는 결과에서 빠진다.
@@ -291,6 +334,22 @@ impl Context {
         let v = self.eval_one(src)?;
         T::deserialize(v).map_err(|e| Error::new(e.0))
     }
+}
+
+/// 읽어 둔 임포트 파일
+struct Cached {
+    src: Rc<str>,
+    /// 파일 시스템에서 읽었으면 그때의 (수정 시각, 크기)
+    stamp: Option<Stamp>,
+    /// 파일 번호 → 파싱한 문서들
+    parsed: HashMap<usize, Rc<Vec<ast::Document>>>,
+}
+
+type Stamp = (Option<SystemTime>, u64);
+
+fn stamp(path: &str) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok(), m.len()))
 }
 
 /// 구문 트리만 만든다 (평가하지 않음). 문서마다 레이블과 내용 하나.
