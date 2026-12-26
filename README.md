@@ -220,6 +220,7 @@ assert_eq!(bar.height, 32);
 | `Context::eval_file(path)` | 파일 평가. 오류에 파일 이름이 붙는다 |
 | `parse(src)` + `Context::eval_parsed(src, &docs)` | 한 번 파싱해 두고 매개변수만 바꿔 여러 번 평가 |
 | `Context::eval_named(name, src)` / `eval_parsed_named` | 소스에 이름(경로)을 붙여 평가. 임포트 상대 경로의 기준이고 오류에 이름이 붙는다 |
+| `Prepared::new(name, src, docs)` + `Context::eval_prepared(&p)` | 같은 문서를 여러 번 평가할 때 임포트 찾기를 한 번만 한다 |
 | `Context::eval_patched((name, src), &[(name, src)…])` | 원본 위에 패치들을 차례로 겹쳐 평가 |
 | `Context::check(name, src)` | 오류를 모두 모으는 검사 (에디터용). 앱이 넣는 값이 없어도 계산할 수 있는 곳은 검사한다 |
 | `parse_lenient(src)` | 오류가 있어도 끝까지 읽은 구문 트리와 오류들 |
@@ -318,7 +319,7 @@ nix develop -c editors/build-zed.sh --install      # Zed 확장 설치
 
 ## 상태
 
-v0.5.1 (명세 s0.5.0). 1.0 전에는 문법과 API 가 바뀔 수 있다. 오류 메시지는 한국어다.
+v0.5.2 (명세 s0.5.0). 1.0 전에는 문법과 API 가 바뀔 수 있다. 오류 메시지는 한국어다.
 
 명세 버전은 1.0 전에는 `s0.x.y`, 1.0 부터는 `sx.y` 로 매긴다. x(1.0 전에는 둘째 자리)는 이전 파일이 깨질 수 있는 변경, 마지막 자리는 기능 추가다. 구현은 x 가 같고 마지막 자리가 자기 것 이하인 파일을 읽는다. 여러 구현 버전이 같은 명세를 따를 수 있다.
 

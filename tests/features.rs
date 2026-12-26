@@ -676,3 +676,49 @@ fn 읽기_함수로_읽은_파일은_하나씩_비울_수_있다() {
     let v = run(&ctx);
     assert_eq!((at(&v, "a.v"), at(&v, "b.v")), (&int(2), &int(1)));
 }
+
+#[test]
+fn 준비해_둔_문서는_임포트를_다시_찾지_않고_같은_결과를_낸다() {
+    let mut ctx = files(&[("lib.daun", "v: 1")]);
+    ctx.set_param("n", Value::Int(2));
+    let text = src("--- a\nx: (import \"lib.daun\")\ny: $n\n--- _b\nz: 1");
+    let docs = daun::parse(&text).unwrap();
+    let p = daun::Prepared::new("m.daun", text.clone(), docs.clone());
+    let want = ctx.eval_parsed_named("m.daun", &text, &docs).unwrap();
+    assert_eq!(ctx.eval_prepared(&p).unwrap(), want);
+    ctx.set_param("n", Value::Int(3));
+    let v = ctx.eval_prepared(&p).unwrap();
+    assert_eq!(at(&v[0].1, "y"), &int(3));
+    // 임포트를 찾다 난 오류는 평가할 때 알린다
+    let text = src("p: \"x\"\nm: (import @p)");
+    let p = daun::Prepared::new("m.daun", text.clone(), daun::parse(&text).unwrap());
+    let e = ctx.eval_prepared(&p).unwrap_err();
+    assert!(e.message.contains("문자열 리터럴"), "{e}");
+}
+
+#[test]
+fn 호스트_값의_경로_오류는_그대로다() {
+    let mut ctx = Context::new();
+    ctx.set_param(
+        "t",
+        Value::Map(vec![
+            ("a".into(), Value::List(vec![Value::Int(1)])),
+            ("s".into(), Value::Int(5)),
+        ]),
+    );
+    let e = |s: &str| body(ctx.eval_one(&src(s)).unwrap_err()).message;
+    assert_eq!(
+        ctx.eval_one(&src("x: $t.a.0")).unwrap().get("x"),
+        Some(&int(1))
+    );
+    assert!(e("x: $t.b").contains("키 'b' 가 없습니다"));
+    assert!(e("x: $t.a.3").contains("인덱스 3 가 범위를 벗어났습니다"));
+    assert!(e("x: $t.a.k").contains("리스트에는 키 'k'"));
+    assert!(e("x: $t.s.k").contains("int 값 안으로는"));
+    assert_eq!(
+        ctx.eval_one(&src("x: (default $t.a.0 9)"))
+            .unwrap()
+            .get("x"),
+        Some(&int(1))
+    );
+}

@@ -145,12 +145,33 @@ fn imports_in(
     Ok(())
 }
 
+/// 처음 파일들의 임포트: (쓴 파일 번호, 경로, 위치)
+pub(crate) type FirstImports = Vec<(usize, String, Span)>;
+
+/// 처음 파일들(`names`, `srcs`, 그 구문 트리 `docs`)에 쓴 임포트를 찾는다.
+pub(crate) fn scan(names: &[Option<String>], srcs: &[&str], docs: &[Document]) -> R<FirstImports> {
+    let mut first = Vec::new();
+    let err = |span: Span, m: &str| at(names, srcs, &[], span, m);
+    imports_in(docs, &mut first, &err)?;
+    Ok(first)
+}
+
 /// 처음 파일들(`names`, `srcs`, 그 구문 트리 `docs`)에서 시작해 임포트한 파일을 모두 불러온다.
 pub(crate) fn load_all(
     ctx: &Context,
     names: &[Option<String>],
     srcs: &[&str],
     docs: &[Document],
+) -> R<ImportSet> {
+    load_from(ctx, names, srcs, scan(names, srcs, docs)?)
+}
+
+/// `scan` 으로 찾아 둔 임포트에서 시작해 임포트한 파일을 모두 불러온다.
+pub(crate) fn load_from(
+    ctx: &Context,
+    names: &[Option<String>],
+    srcs: &[&str],
+    first: FirstImports,
 ) -> R<ImportSet> {
     let roots = names.len();
     let mut set = ImportSet {
@@ -165,12 +186,6 @@ pub(crate) fn load_all(
         .filter_map(|(i, n)| n.clone().map(|n| (n, i)))
         .collect();
 
-    // 처음 파일들의 임포트
-    let mut first = Vec::new();
-    {
-        let err = |span: Span, m: &str| at(names, srcs, &[], span, m);
-        imports_in(docs, &mut first, &err)?;
-    }
     for f in 0..roots {
         let mine: Vec<(usize, String, Span)> = first
             .iter()

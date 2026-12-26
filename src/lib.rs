@@ -245,6 +245,14 @@ impl Context {
         Ok(set.loaded.into_iter().map(|l| l.name).collect())
     }
 
+    /// 준비해 둔 문서들을 평가한다. `eval_parsed_named` 와 같지만 임포트를 다시 찾지 않는다.
+    pub fn eval_prepared(&self, p: &Prepared) -> Result<Vec<(Option<String>, Value)>, Error> {
+        let first = p.imports.clone()?;
+        let names = [Some(p.name.clone())];
+        let set = import::load_from(self, &names, &[&p.src], first)?;
+        self.run_loaded(&names, &[&p.src], &p.docs, set)
+    }
+
     /// 처음 파일들(원본 + 패치)과 원본 문서들로 임포트를 불러와 평가한다.
     fn run(
         &self,
@@ -253,6 +261,16 @@ impl Context {
         docs: &[ast::Document],
     ) -> Result<Vec<(Option<String>, Value)>, Error> {
         let set = import::load_all(self, names, srcs, docs)?;
+        self.run_loaded(names, srcs, docs, set)
+    }
+
+    fn run_loaded(
+        &self,
+        names: &[Option<String>],
+        srcs: &[&str],
+        docs: &[ast::Document],
+        set: import::ImportSet,
+    ) -> Result<Vec<(Option<String>, Value)>, Error> {
         let mut files: Vec<eval::File> = names
             .iter()
             .zip(srcs)
@@ -333,6 +351,39 @@ impl Context {
     pub fn from_str<T: serde::de::DeserializeOwned>(&self, src: &str) -> Result<T, Error> {
         let v = self.eval_one(src)?;
         T::deserialize(v).map_err(|e| Error::new(e.0))
+    }
+}
+
+/// 같은 문서를 여러 번 평가하려고 준비해 둔 것 (`Context::eval_prepared`).
+/// 파싱하고 임포트를 찾는 일을 한 번만 한다.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    name: String,
+    src: String,
+    docs: Vec<ast::Document>,
+    /// 임포트를 찾다 난 오류(문자열이 아닌 경로 등)는 평가할 때 돌려준다
+    imports: Result<import::FirstImports, Error>,
+}
+
+impl Prepared {
+    /// `name` 은 파일 이름(임포트 상대 경로의 기준), `docs` 는 `src` 를 파싱한 문서들이다 (일부만 골라도 된다).
+    pub fn new(
+        name: impl Into<String>,
+        src: impl Into<String>,
+        docs: Vec<ast::Document>,
+    ) -> Prepared {
+        let (name, src) = (name.into(), src.into());
+        let imports = import::scan(&[Some(name.clone())], &[&src], &docs);
+        Prepared {
+            name,
+            src,
+            docs,
+            imports,
+        }
+    }
+
+    pub fn docs(&self) -> &[ast::Document] {
+        &self.docs
     }
 }
 

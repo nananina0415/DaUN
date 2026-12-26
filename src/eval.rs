@@ -172,6 +172,23 @@ fn shape_name(v: &Val) -> &'static str {
     }
 }
 
+/// 호스트 값에서 따라갈 수 있는 데까지 경로를 따라간다: (그 값, 따라간 칸 수).
+/// 값 전체를 바꾸지 않고 필요한 부분만 바꾸기 위해서다. 남은 칸은 `walk` 가 같은 규칙과 오류로 처리한다.
+fn host_path<'v>(mut v: &'v Value, path: &[Seg]) -> (&'v Value, usize) {
+    for (n, seg) in path.iter().enumerate() {
+        let next = match (v, seg) {
+            (Value::Map(_), Seg::Key(k)) => v.get(k),
+            (Value::List(l), Seg::Index(i)) => l.get(*i),
+            _ => None,
+        };
+        match next {
+            Some(x) => v = x,
+            None => return (v, n),
+        }
+    }
+    (v, path.len())
+}
+
 fn from_value<'a>(v: &Value) -> Val<'a> {
     match v {
         Value::Null => Val::Null,
@@ -735,7 +752,10 @@ impl<'a> Ev<'a, '_> {
             }
             NodeKind::Ref(r) => self.resolve_ref(r, cur, node.span)?,
             NodeKind::Param { name, path } => match self.ctx.params.get(name) {
-                Some(v) => self.walk(from_value(v), path, node.span)?,
+                Some(v) => {
+                    let (v, n) = host_path(v, path);
+                    self.walk(from_value(v), &path[n..], node.span)?
+                }
                 None if self.checking.is_some() => return Err(self.unknown(node.span)),
                 None => {
                     return Err(self.err(
@@ -1098,7 +1118,10 @@ impl<'a> Ev<'a, '_> {
                     ));
                 };
                 return match self.ctx.params.get(p) {
-                    Some(v) => self.walk(from_value(v), path, args[0].span),
+                    Some(v) => {
+                        let (v, n) = host_path(v, path);
+                        self.walk(from_value(v), &path[n..], args[0].span)
+                    }
                     None => {
                         let v = self.eval(&args[1], env, cur)?;
                         self.check_default(p, path, &v, args[1].span, self.file_of(cur))?;

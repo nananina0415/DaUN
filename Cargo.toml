@@ -1,6 +1,6 @@
 [package]
 name = "daun"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "DaUN (Declarative and Universal Notation): a declarative, deterministic notation for data, with references and expressions for writing repetition concisely"
 license = "Apache-2.0"
@@ -23,7 +23,7 @@ derive = ["serde", "dep:daun-macros"]
 
 [dependencies]
 # 매크로가 만드는 코드가 daun 내부를 부르므로 같은 버전으로만 짝짓는다
-daun-macros = { version = "=0.5.1", path = "crates/daun-macros", optional = true }
+daun-macros = { version = "=0.5.2", path = "crates/daun-macros", optional = true }
 serde = { version = "1", optional = true }
 
 [dev-dependencies]
