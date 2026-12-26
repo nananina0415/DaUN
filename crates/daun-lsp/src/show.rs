@@ -8,9 +8,27 @@ use crate::text::is_ident;
 use crate::world::{Analysis, Place, Val};
 
 /// 스키마를 쓴 그대로. 이어지는 줄은 첫 줄의 들여쓰기만큼 당긴다.
+/// 블록 맵이면 줄을 바꾸고 두 칸 들여 첫 키 위의 주석부터 보인다.
 pub fn schema(file: &File, s: &SchemaNode) -> String {
     let src = &file.src;
     let start = src[..s.span.start].rfind('\n').map_or(0, |i| i + 1);
+    if matches!(s.kind, SchemaKind::Map(_)) && !src[s.span.start..].starts_with('{') {
+        let mut from = start;
+        for l in src[..start].split_inclusive('\n').rev() {
+            if !l.trim_start().starts_with('#') {
+                break;
+            }
+            from -= l.len();
+        }
+        let indent = s.span.start - start;
+        let mut out = String::new();
+        for l in src[from..s.span.end].trim_end().lines() {
+            let lead = l.bytes().take_while(|c| *c == b' ').count();
+            out.push_str("\n  ");
+            out.push_str(&l[lead.min(indent)..]);
+        }
+        return out;
+    }
     let indent = src[start..].bytes().take_while(|c| *c == b' ').count();
     let mut out = String::new();
     for (i, l) in src[s.span.start..s.span.end].trim_end().lines().enumerate() {
@@ -23,6 +41,12 @@ pub fn schema(file: &File, s: &SchemaNode) -> String {
         }
     }
     out
+}
+
+/// `이름: 타입`
+pub fn typed(name: &str, ty: &str) -> String {
+    let gap = if ty.starts_with('\n') { "" } else { " " };
+    format!("{name}:{gap}{ty}")
 }
 
 /// 값의 타입. 단언이 있으면 단언을, 없으면 값에서 아는 만큼 보인다.

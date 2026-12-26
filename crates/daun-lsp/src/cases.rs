@@ -59,7 +59,9 @@ fn split(s: &SchemaNode, out: &mut Vec<Case>) -> bool {
             let known = split(a, out);
             split(b, out) && known
         }
-        SchemaKind::Fn(_) | SchemaKind::Nothing | SchemaKind::Invalid => false,
+        SchemaKind::Named(_) | SchemaKind::Fn(_) | SchemaKind::Nothing | SchemaKind::Invalid => {
+            false
+        }
     }
 }
 

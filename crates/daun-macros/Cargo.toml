@@ -1,0 +1,15 @@
+[package]
+name = "daun-macros"
+version = "0.5.0"
+edition = "2021"
+description = "Derive macros for daun: Rust types and functions to DaUN schema assertions"
+license = "Apache-2.0"
+repository = "https://github.com/nananina0415/DaUN"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

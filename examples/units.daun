@@ -1,3 +1,4 @@
+#!DaUN s0.5.0
 # 게임 데이터 예시. 애플리케이션이 $difficulty, $hardcore 를 넣어 준다 (없으면 기본값).
 
 _mult: (default $difficulty 1.0)

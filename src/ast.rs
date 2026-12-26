@@ -179,10 +179,13 @@ pub struct Document {
     pub schemas: Vec<SchemaBlock>,
 }
 
+/// 타입 이름을 정하는 블록의 이름: `$$let`
+pub const LET_BLOCK: &str = "let";
+
 /// `$$:` 또는 `$$이름:` 블록
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaBlock {
-    /// `$$types` 의 `types`. 다른 파일이 이 이름으로 임포트한다.
+    /// `$$types` 의 `types`. 다른 파일이 이 이름으로 임포트한다. `$$let` 은 단언이 아니라 타입 이름을 정한다.
     pub name: Option<String>,
     pub entries: Vec<SchemaEntry>,
     /// `$$이름` 자리
@@ -236,6 +239,11 @@ pub enum SchemaSpread {
 }
 
 impl SchemaBlock {
+    /// 타입 이름을 정하는 `$$let` 블록인지
+    pub fn is_let(&self) -> bool {
+        self.name.as_deref() == Some(LET_BLOCK)
+    }
+
     /// 스키마 안에 쓴 식들 (조건, 리스트, 계산된 키, 임포트)
     pub fn exprs(&self) -> Vec<&Node> {
         let mut out = Vec::new();
@@ -286,6 +294,7 @@ fn spread_exprs<'a>(s: &'a SchemaSpread, out: &mut Vec<&'a Node>) {
 pub(crate) fn schema_exprs<'a>(s: &'a SchemaNode, out: &mut Vec<&'a Node>) {
     match &s.kind {
         SchemaKind::Type(_)
+        | SchemaKind::Named(_)
         | SchemaKind::Literal(_)
         | SchemaKind::Nothing
         | SchemaKind::Invalid => {}
@@ -319,6 +328,8 @@ pub struct SchemaNode {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchemaKind {
     Type(BasicType),
+    /// `$$let` 에서 이름 붙인 타입. 대문자로 시작한다.
+    Named(String),
     /// `"row"`, `3`, `true`: 바로 그 값
     Literal(Literal),
     Map(Vec<SchemaEntry>),

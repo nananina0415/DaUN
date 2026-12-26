@@ -11,7 +11,7 @@ use crate::cases::{alternatives, cases, Case};
 use crate::ide::{host_types, relative, Ide};
 use crate::index::*;
 use crate::show;
-use crate::store::{scan, File};
+use crate::store::{modules, scan, File};
 use crate::text::{is_ident, range};
 use crate::world::*;
 
@@ -142,9 +142,10 @@ impl Items {
 }
 
 fn detail(item: &mut CompletionItem, ty: Option<String>) {
-    // 여러 줄 타입은 한 줄로 줄인다
+    // 여러 줄 타입은 주석을 빼고 한 줄로 줄인다
     item.detail = ty.map(|t| {
-        let one: Vec<&str> = t.split_whitespace().collect();
+        let lines = t.lines().filter(|l| !l.trim_start().starts_with('#'));
+        let one: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
         let one = one.join(" ");
         match one.char_indices().nth(80) {
             Some((i, _)) => format!("{}…", &one[..i]),
@@ -204,7 +205,7 @@ impl Ide {
         };
         for text in texts {
             let marked = format!("{}{text}{}", &src[..start], &src[end..]);
-            let f = File::new(path, marked, file.patch);
+            let f = File::new(path, marked);
             let world = World::with_file(&self.store.borrow(), f);
             let a = Analysis::new(&world);
             if self.at_mark(&a, start, &mut items) && !items.out.is_empty() {
@@ -419,6 +420,8 @@ impl Ide {
                 if !name.starts_with('_') {
                     let f = items.add(name, name.clone(), CompletionItemKind::FUNCTION);
                     detail(f, Some(t));
+                    let p = x.at[0];
+                    f.documentation = docs(show::comment(a.file(p.file), p));
                 }
             }
         }
@@ -489,8 +492,9 @@ impl Ide {
                     .filter(|p| *p != own)
                     .map(|p| relative(own, p))
                     .collect();
-                // 가까운 파일부터
+                // 가까운 파일부터. 모듈이 맨 앞에 온다
                 all.sort_by_key(|p| (p.matches('/').count(), p.clone()));
+                all.splice(0..0, modules(own));
                 for p in all {
                     items.add(&p, p.clone(), CompletionItemKind::FILE);
                 }

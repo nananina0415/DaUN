@@ -2,12 +2,17 @@
 
 use daun::{Context, Value};
 
-fn errors(src: &str) -> Vec<(usize, usize)> {
+/// 원본 파일 머리 줄을 붙인다
+fn src(s: &str) -> String {
+    format!("#!DaUN {}\n{s}", daun::SPEC_VERSION)
+}
+
+fn errors(s: &str) -> Vec<(usize, usize)> {
     let mut all: Vec<_> = Context::new()
-        .check("a.daun", src)
+        .check("a.daun", &src(s))
         .errors
         .iter()
-        .map(|e| (e.line, e.column))
+        .map(|e| (e.line - 1, e.column))
         .collect();
     all.sort();
     all
@@ -57,7 +62,7 @@ fn 순환과_긴_계산에서도_끝난다() {
 
 #[test]
 fn 계산한_값을_알려준다() {
-    let src = "a: 2\nb: (calc @a * 3)\nc: { d: [@a, 1] }\n_f: (fn [x] x)";
+    let src = &src("a: 2\nb: (calc @a * 3)\nc: { d: [@a, 1] }\n_f: (fn [x] x)");
     let v = Context::new().check("a.daun", src).values;
     let at = |s: &str| {
         let i = src.find(s).unwrap();

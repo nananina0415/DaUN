@@ -4,14 +4,27 @@ use daun_lsp::Ide;
 use lsp_types::{Location, Position};
 
 /// 첫 파일의 `|` 에 커서를 두고 파일들을 연다
+/// 머리 줄이 없는 원문에는 원본 파일 머리 줄을 붙인다. 위치는 모두 그 줄을 빼고 센다.
+fn with_header(src: &str) -> String {
+    if src.starts_with("#!DaUN") {
+        src.to_string()
+    } else {
+        format!("{}{src}", head())
+    }
+}
+fn head() -> String {
+    format!("#!DaUN {}\n", daun::SPEC_VERSION)
+}
+
 fn open(files: &[(&str, &str)]) -> (Ide, String, usize) {
     let ide = Ide::default();
-    let at = files[0].1.find('|').unwrap_or(0);
+    let first = with_header(files[0].1);
+    let at = first.find('|').unwrap_or(0);
     for (i, (path, src)) in files.iter().enumerate() {
         let src = if i == 0 {
-            src.replacen('|', "", 1)
+            first.replacen('|', "", 1)
         } else {
-            src.to_string()
+            with_header(src)
         };
         ide.store.borrow_mut().open(path, src);
     }
@@ -39,7 +52,7 @@ fn applied(src: &str, label: &str) -> String {
     let Some(lsp_types::CompletionTextEdit::Edit(e)) = item.and_then(|i| i.text_edit) else {
         panic!("{label} 이 없음")
     };
-    let src = src.replacen('|', "", 1);
+    let src = with_header(src).replacen('|', "", 1);
     let pos = |p: Position| -> usize {
         let lines: usize = src
             .split_inclusive('\n')
@@ -48,12 +61,13 @@ fn applied(src: &str, label: &str) -> String {
             .sum();
         lines + p.character as usize
     };
-    format!(
+    let out = format!(
         "{}{}{}",
         &src[..pos(e.range.start)],
         e.new_text,
         &src[pos(e.range.end)..]
-    )
+    );
+    out.strip_prefix(&head()).unwrap_or(&out).to_string()
 }
 
 fn show(all: Vec<Location>) -> Vec<String> {
@@ -61,7 +75,9 @@ fn show(all: Vec<Location>) -> Vec<String> {
         .iter()
         .map(|l| {
             let p = l.range.start;
-            format!("{}:{}:{}", l.uri.path().as_str(), p.line, p.character)
+            // 파일 처음(0:0)은 그대로 둔다
+            let line = p.line.saturating_sub(1);
+            format!("{}:{}:{}", l.uri.path().as_str(), line, p.character)
         })
         .collect();
     out.sort();
@@ -89,7 +105,7 @@ fn errors(files: &[(&str, &str)]) -> Vec<(u32, u32, u32, String)> {
         .into_iter()
         .map(|d| {
             (
-                d.range.start.line,
+                d.range.start.line.saturating_sub(1),
                 d.range.start.character,
                 d.range.end.character,
                 d.message,
@@ -324,6 +340,23 @@ fn 타입과_값과_설명을_보여준다() {
 }
 
 #[test]
+fn 블록으로_쓴_타입을_들여쓰기를_맞춰_보여준다() {
+    let h = hover("a: $|t\n$$:\n  $t:\n    # 색\n    x:\n      y: int\n    z: str\n");
+    assert!(
+        h.contains("$t:\n  # 색\n  x:\n    y: int\n  z: str\n```"),
+        "{h}"
+    );
+}
+
+#[test]
+fn 직접_쓴_키에_단언의_설명을_보여준다() {
+    let h = hover(
+        "m: { ax|is: \"row\" }\n$$:\n  m:\n    # 놓는 방향\n    axis?: \"row\" | \"column\"\n",
+    );
+    assert!(h.contains("놓는 방향"), "{h}");
+}
+
+#[test]
 fn 오류를_그_자리에_보인다() {
     let e = errors(&[("/a.daun", "가: 1")]);
     assert_eq!(e.len(), 1, "{e:?}");
@@ -346,14 +379,18 @@ fn 임포트한_파일의_오류는_임포트한_자리에_보인다() {
         ("/x/t.daun", "a: @"),
     ]);
     assert_eq!((e[0].0, e[0].1), (1, 4));
-    assert!(e[0].3.starts_with("t.daun:1:"), "{e:?}");
+    // 다른 파일의 자리는 머리 줄까지 센 줄로 보인다
+    assert!(e[0].3.starts_with("t.daun:2:"), "{e:?}");
     let e = errors(&[("/x/a.daun", "a: (import \"no.daun\")")]);
     assert_eq!((e[0].0, e[0].1, e[0].2), (0, 3, 21), "{e:?}");
 }
 
 #[test]
 fn 패치_파일은_문법만_검사한다() {
-    let patch = "font:\n  size: (calc self + 2)\n  !ligatures\n+new: 1\n";
+    let patch = &format!(
+        "#!DaUN {} patch\nfont:\n  size: (calc self + 2)\n  !ligatures\n+new: 1\n",
+        daun::SPEC_VERSION
+    );
     assert_eq!(errors(&[("/p.daun", patch)]), []);
     let (ide, path, _) = open(&[("/p.daun", patch)]);
     let broken = patch.replace("+ 2)", "+ ");
@@ -461,4 +498,107 @@ fn 함수_도구에_넘긴_함수의_인자를_안다() {
     assert_eq!(c("(match 1 1 -> @u.0.| else -> 2)"), ["hp", "name"]);
     assert!(c("(map |  @u)").contains(&"abs".into()));
     assert!(hover("a: (map a|bs [1])").contains("(abs x)"));
+}
+
+#[test]
+fn 모듈은_위쪽_폴더의_daun_폴더에서_찾는다() {
+    let root = std::env::temp_dir().join(format!("daun-lsp-module-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("daun")).unwrap();
+    std::fs::create_dir_all(root.join("src/ui")).unwrap();
+    std::fs::write(
+        root.join("daun/app.daun"),
+        with_header("$$functions:\n  # 두 배\n  twice: fn(int) -> int\n"),
+    )
+    .unwrap();
+    let file = root.join("src/ui/a.daun").to_string_lossy().into_owned();
+    let module = root.join("daun/app.daun").to_string_lossy().into_owned();
+    let import = "$$: { ...(import \"@app\" \"$$functions\") }\n";
+    let at = |src: &str| {
+        let (ide, path, at) = open(&[(&file, src)]);
+        (ide, path, at)
+    };
+    let (ide, path, i) = at(&format!("{import}a: (twi|ce 1)"));
+    let h = ide.hover(&path, i).unwrap().0;
+    assert!(
+        h.contains("twice: fn(int) -> int") && h.contains("두 배"),
+        "{h}"
+    );
+    assert_eq!(show(ide.definition(&path, i)), [format!("{module}:2:2")]);
+    let (ide, path, _) = at(&format!("{import}a: (twice \"1\")"));
+    let e: Vec<String> = ide
+        .diagnostics(&path)
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert!(e.len() == 1 && e[0].contains("fn(int) -> int"), "{e:?}");
+    let (ide, path, i) = at("a: (import \"|\")");
+    let labels: Vec<String> = ide
+        .complete(&path, i)
+        .into_iter()
+        .map(|c| c.label)
+        .collect();
+    assert_eq!(
+        labels.first().map(String::as_str),
+        Some("@app"),
+        "{labels:?}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn 이름_붙인_타입을_따라_완성하고_정의로_간다() {
+    // 커서 표시 `|` 가 타입의 `|` 보다 앞에 오도록 $$let 을 뒤에 둔다
+    let types = "$$let:\n  # 놓는 방향\n  Axis: \"row\" | \"column\"\n  Box: { axis?: Axis, kids?: [Box] }\n";
+    let doc = |s: &str| format!("{s}\n$$:\n  b: Box\n{types}");
+    assert_eq!(complete(&doc("b: { | }")), ["axis", "kids"]);
+    assert_eq!(complete(&doc("b: { kids: [{ | }] }")), ["axis", "kids"]);
+    assert_eq!(
+        complete(&doc("b: { axis: \"|\" }")),
+        ["\"row\"", "\"column\""]
+    );
+    let h = hover(&format!("$$:\n  b: {{ axis: Ax|is }}\n{types}"));
+    assert!(
+        h.contains("Axis: \"row\" | \"column\"") && h.contains("놓는 방향"),
+        "{h}"
+    );
+    // 키의 타입이 이름이면 그 정의와 설명도 보인다
+    let h = hover(&doc("b: { ax|is: \"row\" }"));
+    assert!(
+        h.contains("axis: Axis")
+            && h.contains("Axis: \"row\" | \"column\"")
+            && h.contains("놓는 방향"),
+        "{h}"
+    );
+    let at = def(&[("/a.daun", &format!("$$:\n  b: B|ox\n{types}"))]);
+    assert_eq!(at, ["/a.daun:5:2"]);
+    // 다른 파일의 $$let 을 임포트한 이름
+    let at = def(&[
+        (
+            "/x/a.daun",
+            "$$let:\n  ...(import \"t.daun\" \"$$let\")\n$$:\n  b: Si|ze",
+        ),
+        ("/x/t.daun", "$$let:\n  Size: int"),
+    ]);
+    assert_eq!(at, ["/x/t.daun:1:2"]);
+}
+
+#[test]
+fn 머리_줄이_없거나_틀리면_알린다() {
+    let e = errors(&[("/a.daun", "#!DaUN s9.0\na: 1")]);
+    assert!(
+        e.len() == 1 && e[0].3.contains("호환되지 않습니다"),
+        "{e:?}"
+    );
+    let (ide, path, _) = open(&[("/a.daun", "a: 1")]);
+    ide.store.borrow_mut().open(&path, "a: 1".into());
+    let e: Vec<String> = ide
+        .diagnostics(&path)
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert!(e.len() == 1 && e[0].contains("첫 줄에 파일 머리"), "{e:?}");
+    // 머리 줄에 patch 가 없으면 키 앞 표시는 오류다
+    let e = errors(&[("/p.daun", "+new: 1")]);
+    assert!(!e.is_empty(), "{e:?}");
 }

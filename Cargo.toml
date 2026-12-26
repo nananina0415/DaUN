@@ -1,6 +1,6 @@
 [package]
 name = "daun"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "DaUN (Declarative and Universal Notation): a declarative, deterministic notation for data, with references and expressions for writing repetition concisely"
 license = "Apache-2.0"
@@ -11,16 +11,23 @@ categories = ["config", "parser-implementations"]
 exclude = ["/crates", "/editors", "/flake.nix", "/flake.lock"]
 
 [workspace]
-members = ["crates/daun-lsp"]
+members = ["crates/daun-lsp", "crates/daun-macros"]
 exclude = ["editors/zed"]
 
 [features]
 default = ["serde"]
 # Value -> 사용자 구조체 변환 (serde::Deserialize), Value 직렬화
 serde = ["dep:serde"]
+# Rust 타입과 함수에서 스키마 단언 만들기: derive(Schema), #[daun::function]
+derive = ["serde", "dep:daun-macros"]
 
 [dependencies]
+daun-macros = { version = "0.5.0", path = "crates/daun-macros", optional = true }
 serde = { version = "1", optional = true }
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
+
+[[test]]
+name = "module"
+required-features = ["derive"]

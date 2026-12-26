@@ -19,24 +19,17 @@ pub struct File {
 }
 
 impl File {
-    /// `was_patch`: 고치기 전에 패치 파일이었는지. 쓰다 만 상태에서도 패치로 계속 읽는다.
-    pub fn new(path: &str, src: String, was_patch: bool) -> Self {
-        let (mut docs, mut errors) = daun::parse_lenient(&src);
-        let mut patch = false;
-        if !errors.is_empty() {
+    /// 머리 줄에 `patch` 가 있으면 패치 파일로 읽는다
+    pub fn new(path: &str, src: String) -> Self {
+        let patch = daun::read_header(&src).is_ok_and(|h| h.patch);
+        let (docs, errors) = if patch {
             match daun::parse_patch(&src) {
-                Ok(d) => {
-                    patch = true;
-                    docs = d;
-                    errors.clear();
-                }
-                Err(e) if was_patch => {
-                    patch = true;
-                    errors = vec![e];
-                }
-                Err(_) => {}
+                Ok(d) => (d, Vec::new()),
+                Err(e) => (Vec::new(), vec![e]),
             }
-        }
+        } else {
+            daun::parse_lenient(&src)
+        };
         File {
             path: path.to_string(),
             src,
@@ -57,8 +50,7 @@ pub struct Store {
 
 impl Store {
     pub fn open(&mut self, path: &str, src: String) {
-        let was_patch = self.open.get(path).is_some_and(|f| f.patch);
-        let file = File::new(path, src, was_patch);
+        let file = File::new(path, src);
         self.open.insert(path.to_string(), Rc::new(file));
     }
 
@@ -82,12 +74,54 @@ impl Store {
             }
         }
         let src = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let file = Rc::new(File::new(path, src, false));
+        let file = Rc::new(File::new(path, src));
         self.disk
             .borrow_mut()
             .insert(path.to_string(), (stamp, file.clone()));
         Ok(file)
     }
+}
+
+/// 모듈 파일을 두는 폴더 이름. `@이름` 은 임포트하는 파일에서 위로 올라가며 처음 찾은 `daun/이름.daun` 이다.
+pub const MODULE_DIR: &str = "daun";
+
+/// 임포트에 쓴 경로를 `base` 파일 기준으로 푼다. 찾지 못한 모듈은 `@이름` 그대로 둔다.
+pub fn resolve(base: &str, path: &str) -> String {
+    match path.strip_prefix('@') {
+        Some(name) if !name.contains('/') => module_dirs(base)
+            .map(|d| d.join(format!("{name}.daun")))
+            .find(|p| p.is_file())
+            .map_or_else(|| path.to_string(), |p| p.to_string_lossy().into_owned()),
+        _ => daun::resolve_import(Some(base), path),
+    }
+}
+
+/// `base` 파일에서 위로 올라가며 있는 모듈 폴더들 (가까운 것부터)
+fn module_dirs(base: &str) -> impl Iterator<Item = std::path::PathBuf> + '_ {
+    Path::new(base)
+        .ancestors()
+        .skip(1)
+        .map(|d| d.join(MODULE_DIR))
+        .filter(|d| d.is_dir())
+}
+
+/// `base` 에서 임포트할 수 있는 모듈 이름들 (가까운 폴더의 것이 앞선다)
+pub fn modules(base: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in module_dirs(base) {
+        let Ok(entries) = std::fs::read_dir(d) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| Some(e.file_name().to_str()?.strip_suffix(".daun")?.to_string()))
+            .map(|n| format!("@{n}"))
+            .filter(|n| !out.contains(n))
+            .collect();
+        names.sort();
+        out.extend(names);
+    }
+    out
 }
 
 /// 한 번에 찾아볼 파일 수

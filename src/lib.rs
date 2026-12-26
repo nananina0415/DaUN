@@ -5,19 +5,31 @@ pub mod ast;
 mod de;
 mod error;
 mod eval;
+mod header;
 mod import;
+mod module;
 mod parser;
 mod patch;
+mod schema;
 mod value;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// 함수를 호스트 함수로 쓸 수 있게 하는 속성과, 타입의 모양을 만드는 `derive`
+#[cfg(feature = "derive")]
+pub use daun_macros::{function, Schema};
 #[cfg(feature = "serde")]
 pub use de::DeError;
 pub use error::Error;
 pub use eval::Checked;
+pub use header::{read_header, Header, SPEC_VERSION};
+#[cfg(feature = "serde")]
+#[doc(hidden)]
+pub use module::arg;
+pub use module::{Arg, Function, FunctionInfo, Module};
+pub use schema::{Field, Schema, Shape};
 pub use value::Value;
 
 /// 호스트 함수: 계산이 끝난 인자들을 받아 값을 돌려준다. 오류는 메시지 문자열.
@@ -32,6 +44,8 @@ pub struct Context {
     pub(crate) params: HashMap<String, Value>,
     pub(crate) functions: HashMap<String, Box<HostFn>>,
     loader: Option<Box<Loader>>,
+    /// `@이름` 으로 임포트하는 모듈의 원문
+    modules: HashMap<String, String>,
     /// 읽은 임포트 파일 (경로 → 원문)
     cache: RefCell<HashMap<String, String>>,
 }
@@ -62,8 +76,19 @@ impl Context {
         self
     }
 
+    /// 모듈의 함수를 등록하고, 타입을 `(import "@이름" "$$블록")` 으로 쓸 수 있게 한다.
+    pub fn add_module(&mut self, module: &Module) -> &mut Self {
+        for f in module.host_functions() {
+            let f = f.clone();
+            self.register(f.name(), move |args| f.call(args));
+        }
+        self.modules
+            .insert(format!("@{}", module.name()), module.source());
+        self
+    }
+
     /// 임포트 파일을 읽는 방법을 바꾼다 (기본: 파일 시스템). 내장 파일이나 가상 파일에 쓴다.
-    /// 읽어 둔 파일은 비운다.
+    /// 등록한 모듈이 아닌 `@` 경로도 그대로 넘긴다. 읽어 둔 파일은 비운다.
     pub fn set_loader(
         &mut self,
         f: impl Fn(&str) -> Result<String, String> + 'static,
@@ -80,11 +105,15 @@ impl Context {
 
     /// 임포트 파일 원문. 한 번 읽은 파일은 저장해 두고 다시 쓴다.
     pub(crate) fn load(&self, path: &str) -> Result<String, String> {
+        if let Some(src) = self.modules.get(path) {
+            return Ok(src.clone());
+        }
         if let Some(src) = self.cache.borrow().get(path) {
             return Ok(src.clone());
         }
         let src = match &self.loader {
             Some(f) => f(path)?,
+            None if path.starts_with('@') => return Err("등록하지 않은 모듈입니다".into()),
             None => std::fs::read_to_string(path).map_err(|e| e.to_string())?,
         };
         self.cache

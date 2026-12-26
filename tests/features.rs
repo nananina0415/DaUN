@@ -4,13 +4,27 @@ use std::collections::HashMap;
 
 use daun::{eval_one, Context, Value};
 
-fn ok(src: &str) -> Value {
+/// 원본 파일 머리 줄을 붙인다
+fn src(s: &str) -> String {
+    format!("#!DaUN {}\n{s}", daun::SPEC_VERSION)
+}
+/// 머리 줄을 빼고 센 오류 위치 (원문의 첫 줄이 1)
+fn body(mut e: daun::Error) -> daun::Error {
+    if e.line > 0 {
+        e.line -= 1;
+    }
+    e
+}
+
+fn ok(text: &str) -> Value {
+    let src = &src(text);
     eval_one(src).unwrap_or_else(|e| panic!("평가 실패:\n{e}\n--- 소스 ---\n{src}"))
 }
-fn err(src: &str) -> daun::Error {
+fn err(text: &str) -> daun::Error {
+    let src = &src(text);
     match eval_one(src) {
         Ok(v) => panic!("오류여야 하는데 성공: {v:?}\n--- 소스 ---\n{src}"),
-        Err(e) => e,
+        Err(e) => body(e),
     }
 }
 fn at<'a>(v: &'a Value, path: &str) -> &'a Value {
@@ -26,13 +40,15 @@ fn s(x: &str) -> Value {
 
 /// 메모리 안의 파일들로 임포트하는 환경
 fn files(list: &[(&str, &str)]) -> Context {
-    let map: HashMap<String, String> = list
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let map: HashMap<String, String> = list.iter().map(|(k, v)| (k.to_string(), src(v))).collect();
     let mut ctx = Context::new();
     ctx.set_loader(move |p| map.get(p).cloned().ok_or_else(|| "없는 파일".to_string()));
     ctx
+}
+
+/// 패치 파일 머리 줄을 붙인다
+fn patch_src(s: &str) -> String {
+    format!("#!DaUN {} patch\n{s}", daun::SPEC_VERSION)
 }
 
 fn one(r: Result<Vec<(Option<String>, Value)>, daun::Error>) -> Value {
@@ -42,19 +58,23 @@ fn one(r: Result<Vec<(Option<String>, Value)>, daun::Error>) -> Value {
 }
 
 fn patched(base: &str, patches: &[&str]) -> Value {
-    let named: Vec<(String, &str)> = patches
+    let named: Vec<(String, String)> = patches
         .iter()
         .enumerate()
-        .map(|(i, p)| (format!("p{i}.daun"), *p))
+        .map(|(i, p)| (format!("p{i}.daun"), patch_src(p)))
         .collect();
-    let refs: Vec<(&str, &str)> = named.iter().map(|(n, p)| (n.as_str(), *p)).collect();
-    one(Context::new().eval_patched(("base.daun", base), &refs))
+    let refs: Vec<(&str, &str)> = named
+        .iter()
+        .map(|(n, p)| (n.as_str(), p.as_str()))
+        .collect();
+    one(Context::new().eval_patched(("base.daun", &src(base)), &refs))
 }
 
 fn patch_err(base: &str, patch: &str) -> daun::Error {
-    match Context::new().eval_patched(("base.daun", base), &[("p.daun", patch)]) {
+    let (base, patch) = (src(base), patch_src(patch));
+    match Context::new().eval_patched(("base.daun", &base), &[("p.daun", &patch)]) {
         Ok(v) => panic!("오류여야 하는데 성공: {v:?}"),
-        Err(e) => e,
+        Err(e) => body(e),
     }
 }
 
@@ -188,13 +208,13 @@ fn 파일을_임포트한다() {
     ]);
     let v = one(ctx.eval_named(
         "ui/main.daun",
-        r#"
+        &src(r#"
 _t: (import "theme.daun")
 hue: @_t._hue
 accent: @_t.accent
 big: (@_t._shade 4)
 btn: (import "parts/btn.daun")
-"#,
+"#),
     ));
     assert_eq!(at(&v, "hue"), &int(220));
     assert_eq!(at(&v, "accent"), &s("hsl(220)"));
@@ -208,15 +228,15 @@ fn 여러_문서_파일은_레이블로_고른다() {
         "lib.daun",
         "--- light\nbg: \"white\"\n--- dark\nbg: @@_base.bg\n--- _base\nbg: \"black\"",
     )]);
-    let v = one(ctx.eval_named("main.daun", "d: (import \"lib.daun\" \"dark\")"));
+    let v = one(ctx.eval_named("main.daun", &src("d: (import \"lib.daun\" \"dark\")")));
     assert_eq!(at(&v, "d.bg"), &s("black"));
 
     let e = ctx
-        .eval_named("main.daun", "d: (import \"lib.daun\")")
+        .eval_named("main.daun", &src("d: (import \"lib.daun\")"))
         .unwrap_err();
     assert!(e.message.contains("하나가 아닙니다"), "{e}");
     let e = ctx
-        .eval_named("main.daun", "d: (import \"lib.daun\" \"nope\")")
+        .eval_named("main.daun", &src("d: (import \"lib.daun\" \"nope\")"))
         .unwrap_err();
     assert!(e.message.contains("light, dark, _base"), "{e}");
 }
@@ -224,7 +244,7 @@ fn 여러_문서_파일은_레이블로_고른다() {
 #[test]
 fn 밑줄_문서만_더_있으면_레이블_없이_임포트한다() {
     let ctx = files(&[("lib.daun", "--- main\nx: @@_h.y\n--- _h\ny: 1")]);
-    let v = one(ctx.eval_named("main.daun", "a: (import \"lib.daun\")"));
+    let v = one(ctx.eval_named("main.daun", &src("a: (import \"lib.daun\")")));
     assert_eq!(at(&v, "a.x"), &int(1));
 }
 
@@ -235,14 +255,14 @@ fn 순환_임포트는_경로와_함께_오류다() {
         ("b.daun", "y: (import \"a.daun\")"),
     ]);
     let e = ctx
-        .eval_named("main.daun", "m: (import \"a.daun\")")
+        .eval_named("main.daun", &src("m: (import \"a.daun\")"))
         .unwrap_err();
     assert!(e.message.contains("순환 임포트"), "{e}");
     assert_eq!(e.chain, vec!["a.daun", "b.daun", "a.daun"]);
     assert_eq!(e.file.as_deref(), Some("b.daun"));
 
     let e = ctx
-        .eval_named("a.daun", "x: (import \"a.daun\")")
+        .eval_named("a.daun", &src("x: (import \"a.daun\")"))
         .unwrap_err();
     assert_eq!(e.chain, vec!["a.daun", "a.daun"]);
 }
@@ -254,25 +274,26 @@ fn 임포트_오류는_그_파일_이름과_위치를_보인다() {
         ("syntax.daun", "a: [1,"),
     ]);
     let e = ctx
-        .eval_named("main.daun", "m: (import \"bad.daun\")")
+        .eval_named("main.daun", &src("m: (import \"bad.daun\")"))
         .unwrap_err();
     assert_eq!(e.file.as_deref(), Some("bad.daun"));
-    assert_eq!(e.line, 2);
+    // 머리 줄까지 센 줄
+    assert_eq!(e.line, 3);
 
     let e = ctx
-        .eval_named("main.daun", "m: (import \"syntax.daun\")")
+        .eval_named("main.daun", &src("m: (import \"syntax.daun\")"))
         .unwrap_err();
     assert_eq!(e.file.as_deref(), Some("syntax.daun"));
 
     let e = ctx
-        .eval_named("main.daun", "a: 1\nm: (import \"missing.daun\")")
+        .eval_named("main.daun", &src("a: 1\nm: (import \"missing.daun\")"))
         .unwrap_err();
     assert_eq!(e.file.as_deref(), Some("main.daun"));
-    assert_eq!((e.line, e.column), (2, 4));
+    assert_eq!((e.line, e.column), (3, 4));
     assert!(e.message.contains("missing.daun"), "{e}");
 
     let e = ctx
-        .eval_named("main.daun", "p: \"x.daun\"\nm: (import @p)")
+        .eval_named("main.daun", &src("p: \"x.daun\"\nm: (import @p)"))
         .unwrap_err();
     assert!(e.message.contains("문자열 리터럴"), "{e}");
 }
@@ -286,7 +307,7 @@ fn 임포트한_파일_목록을_돌려준다() {
     let list = ctx
         .imports(
             Some("main.daun"),
-            "x: (import \"a/x.daun\")\ny: (import \"y.daun\")",
+            &src("x: (import \"a/x.daun\")\ny: (import \"y.daun\")"),
         )
         .unwrap();
     assert_eq!(list, vec!["a/x.daun", "y.daun"]);
@@ -296,8 +317,8 @@ fn 임포트한_파일_목록을_돌려준다() {
 fn 임포트는_파일_시스템에서_읽는다() {
     let dir = std::env::temp_dir().join(format!("daun-import-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
-    std::fs::write(dir.join("sub/lib.daun"), "v: 42").unwrap();
-    std::fs::write(dir.join("main.daun"), "x: (import \"sub/lib.daun\")").unwrap();
+    std::fs::write(dir.join("sub/lib.daun"), src("v: 42")).unwrap();
+    std::fs::write(dir.join("main.daun"), src("x: (import \"sub/lib.daun\")")).unwrap();
     let v = Context::new().eval_file(dir.join("main.daun")).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(at(&v[0], "x.v"), &int(42));
@@ -312,13 +333,13 @@ fn 읽어_둔_임포트_파일은_비울_때까지_다시_쓴다() {
     let mut ctx = Context::new();
     ctx.set_loader(move |_| {
         c.set(c.get() + 1);
-        Ok(format!("v: {}", c.get()))
+        Ok(src(&format!("v: {}", c.get())))
     });
-    let src = "x: (import \"lib.daun\")";
-    assert_eq!(at(&one(ctx.eval_named("m.daun", src)), "x.v"), &int(1));
-    assert_eq!(at(&one(ctx.eval_named("m.daun", src)), "x.v"), &int(1));
+    let main = src("x: (import \"lib.daun\")");
+    assert_eq!(at(&one(ctx.eval_named("m.daun", &main)), "x.v"), &int(1));
+    assert_eq!(at(&one(ctx.eval_named("m.daun", &main)), "x.v"), &int(1));
     ctx.clear_cache();
-    assert_eq!(at(&one(ctx.eval_named("m.daun", src)), "x.v"), &int(2));
+    assert_eq!(at(&one(ctx.eval_named("m.daun", &main)), "x.v"), &int(2));
     assert_eq!(count.get(), 2);
 }
 
@@ -432,17 +453,26 @@ ref: @_btn
 fn 레이블로_문서를_짝짓는다() {
     let base = "--- light\nbg: \"white\"\n--- dark\nbg: \"black\"";
     let r = Context::new()
-        .eval_patched(("b.daun", base), &[("p.daun", "--- dark\nbg: \"navy\"")])
+        .eval_patched(
+            ("b.daun", &src(base)),
+            &[("p.daun", &patch_src("--- dark\nbg: \"navy\""))],
+        )
         .unwrap();
     assert_eq!(at(&r[1].1, "bg"), &s("navy"));
     assert_eq!(at(&r[0].1, "bg"), &s("white"));
 
     let e = Context::new()
-        .eval_patched(("b.daun", base), &[("p.daun", "bg: \"navy\"")])
+        .eval_patched(
+            ("b.daun", &src(base)),
+            &[("p.daun", &patch_src("bg: \"navy\""))],
+        )
         .unwrap_err();
     assert!(e.message.contains("원본 문서가 하나일 때만"), "{e}");
     let e = Context::new()
-        .eval_patched(("b.daun", base), &[("p.daun", "--- dim\nbg: 1")])
+        .eval_patched(
+            ("b.daun", &src(base)),
+            &[("p.daun", &patch_src("--- dim\nbg: 1"))],
+        )
         .unwrap_err();
     assert!(e.message.contains("'dim'"), "{e}");
 }
@@ -504,10 +534,10 @@ fn 패치_안에서_임포트와_함수를_쓴다() {
     // 임포트 경로는 패치 파일 기준: ui/../extra.daun = extra.daun
     let ctx = files(&[("extra.daun", "_inc: (fn [x] (+ x 1))")]);
     let v = one(ctx.eval_patched(
-        ("ui/base.daun", "font:\n  size: 14"),
+        ("ui/base.daun", &src("font:\n  size: 14")),
         &[(
             "ui/p.daun",
-            "font:\n  size: (@._e._inc self)\n  +_e: (import \"../extra.daun\")",
+            &patch_src("font:\n  size: (@._e._inc self)\n  +_e: (import \"../extra.daun\")"),
         )],
     ));
     assert_eq!(at(&v, "font.size"), &Value::Float(15.0));
@@ -520,7 +550,7 @@ fn 문서의_예시() {
     let ctx = files(&[("theme.daun", theme)]);
     let v = one(ctx.eval_named(
         "bar.daun",
-        "_t: (import \"theme.daun\")\nbackground: @_t.accent",
+        &src("_t: (import \"theme.daun\")\nbackground: @_t.accent"),
     ));
     assert_eq!(at(&v, "background"), &s("hsl(220 60% 50%)"));
     let v = patched(theme, &["_hue: 10\nhover: \"red\""]);

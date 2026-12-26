@@ -2,6 +2,7 @@
 //!
 //! - 경로는 문자열 리터럴만 쓸 수 있다. 그래서 평가하기 전에 어떤 파일이 필요한지 다 안다.
 //! - 상대 경로는 임포트하는 파일의 폴더 기준이다. 이름 없는 소스면 그대로 쓴다.
+//! - `@이름` 은 파일이 아니라 앱이 등록한 모듈이다. 어디서 임포트하든 같은 것을 가리킨다.
 //! - 순환 임포트(a → b → a)는 오류다.
 
 use std::collections::HashMap;
@@ -28,6 +29,9 @@ pub(crate) struct ImportSet {
 
 /// `base` 파일 기준으로 `rel` 을 푼다. `/` 로 잇고 `.`, `..` 를 정리한다.
 pub(crate) fn resolve(base: Option<&str>, rel: &str) -> String {
+    if rel.starts_with('@') {
+        return rel.to_string();
+    }
     let mut parts: Vec<&str> = Vec::new();
     if !rel.starts_with('/') {
         if let Some(b) = base {
@@ -286,5 +290,7 @@ mod tests {
         assert_eq!(resolve(None, "d.daun"), "d.daun");
         assert_eq!(resolve(Some("c.daun"), "../d.daun"), "../d.daun");
         assert_eq!(resolve(Some("x"), "/abs/d.daun"), "/abs/d.daun");
+        assert_eq!(resolve(Some("/root/c.daun"), "@app"), "@app");
+        assert_eq!(resolve(Some("@lib/ui/c.daun"), "../d.daun"), "@lib/d.daun");
     }
 }

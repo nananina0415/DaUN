@@ -6,6 +6,7 @@
 - 결과가 무엇을 뜻하는지는 그것을 읽는 애플리케이션이 정한다. 설정, 스키마와 타입, 쿼리, 표 형태의 데이터, 게임 모딩 데이터처럼 여러 종류의 데이터를 같은 표기로 적을 수 있다.
 
 ```daun
+#!DaUN s0.5.0
 _base: { hp: 100, speed: 1.0 }
 
 units:
@@ -46,6 +47,7 @@ loot: (for id in (keys @units)
 - **함수와 임포트**: `(fn [x] …)` 로 함수를 만들어 `(@_f 1)` 로 부르고, `(import "theme.daun")` 로 다른 파일의 문서를 가져온다. 재귀와 순환 임포트는 오류라 평가는 항상 끝난다.
 - **패치**: 원본 파일 위에 패치 파일을 겹쳐 일부 값만 고친다. 원본에 없는 키나 모양이 다른 값은 오류로 알려 준다.
 - **스키마 단언**: `$$` 블록에 이름이 가져야 할 모양을 적으면, 값이 모양과 다를 때 오류로 알려 준다.
+- **파일 머리**: 첫 줄 `#!DaUN s0.5.0` 에 따르는 명세 버전을 적는다. 패치 파일은 `#!DaUN s0.5.0 patch` 다. 명세 버전(`s`)은 구현 버전(`v`)과 따로 매긴다.
 - **확장**: 플레이스홀더(`$이름`) 값과 호스트 함수를 애플리케이션이 넣어 준다.
 
 YAML 과 비슷해 보이지만 **YAML 과 호환되지 않는다.** 기존 YAML 파일은 대부분 그대로 읽히지 않는다.
@@ -98,6 +100,7 @@ hover:   { background: @_bg.hover,   radius: @@tokens.radius }
 ## 함수, 임포트, 패치
 
 ```daun
+#!DaUN s0.5.0
 # theme.daun
 _hue: 220
 _shade: (fn [l] (fmt "hsl({} 60% {}%)" @_hue l))
@@ -106,14 +109,16 @@ hover: (@_shade 60)
 ```
 
 ```daun
+#!DaUN s0.5.0
 # bar.daun
 _t: (import "theme.daun")
 background: @_t.accent
 ```
 
-패치 파일은 원본 위에 겹쳐 일부만 고친다. `_hue` 를 바꾸면 그 값으로 계산한 `accent`, `hover` 도 바뀐다. 키 앞 표시로 새 키(`+`), 교체(`=`), 지우기(`!`)를 하고, `self` 는 덮기 전 값이다. 문서 맨 처음의 `let:` 블록에는 패치에서만 쓰는 지역 변수를 둔다.
+패치 파일은 원본 위에 겹쳐 일부만 고친다. 머리 줄에 `patch` 를 붙인다. `_hue` 를 바꾸면 그 값으로 계산한 `accent`, `hover` 도 바뀐다. 키 앞 표시로 새 키(`+`), 교체(`=`), 지우기(`!`)를 하고, `self` 는 덮기 전 값이다. 문서 맨 처음의 `let:` 블록에는 패치에서만 쓰는 지역 변수를 둔다.
 
 ```daun
+#!DaUN s0.5.0 patch
 _hue: 10
 hover: "red"
 +border: 1
@@ -139,6 +144,7 @@ $$:
 - 대상은 문서 최상위 키, 최상위부터의 경로, 플레이스홀더다. 대상이 없으면 검사하지 않는다.
 - `enemy: { point: int }` 는 `enemy` 가 있으면 int 인 `point` 도 있어야 하고 다른 키는 없어야 한다. `enemy.point: int` 는 `point` 가 있을 때만 검사한다.
 - 맵 스키마에 `...` 을 넣으면 적지 않은 키도 허용한다.
+- `$$let:` 에 `Size: int | "fill"` 처럼 대문자 이름을 붙이면 다른 스키마에서 `Size` 로 쓴다. 자기 안에 다시 쓸 수도 있다.
 - `$$types:` 처럼 이름을 붙이면 다른 파일의 `$$` 블록에서 `...(import "types.daun" "$$types")` 로 가져온다.
 
 **대상은 위처럼 하나씩 나열하는 것을 권장한다.** 조건문과 반복문도 쓸 수 있지만, 무엇을 보장하는지 읽기 어려워지고 에디터가 단언을 미리 알지 못할 수 있다.
@@ -157,7 +163,7 @@ daun = { git = "https://github.com/nananina0415/DaUN" }
 ```rust
 use daun::Value;
 
-let v = daun::eval_one(r#"
+let v = daun::eval_one(r#"#!DaUN s0.5.0
 base: { hp: 100 }
 goblin: { ...@base, hp: (int @base.hp * 0.8) }
 "#).unwrap();
@@ -177,7 +183,7 @@ ctx.set_param("difficulty", 1.5)
         _ => Err("인자는 하나입니다".into()),
     });
 
-let v = ctx.eval_one("hp: (double (calc 10 * $difficulty))").unwrap();
+let v = ctx.eval_one("#!DaUN s0.5.0\nhp: (double (calc 10 * $difficulty))").unwrap();
 assert_eq!(v.get("hp"), Some(&Value::Float(30.0)));
 ```
 
@@ -191,7 +197,7 @@ enum Position { Top, Bottom }
 #[derive(serde::Deserialize)]
 struct Bar { height: u32, opacity: f32, position: Position }
 
-let bar: Bar = daun::from_str(r#"
+let bar: Bar = daun::from_str(r#"#!DaUN s0.5.0
 _base: 0.5
 height: 32
 opacity: (calc @_base + 0.1)
@@ -218,6 +224,7 @@ assert_eq!(bar.height, 32);
 | `Context::check(name, src)` | 오류를 모두 모으는 검사 (에디터용). 앱이 넣는 값이 없어도 계산할 수 있는 곳은 검사한다 |
 | `parse_lenient(src)` | 오류가 있어도 끝까지 읽은 구문 트리와 오류들 |
 | `Context::imports(name, src)` | 임포트하는 파일 목록 (다른 파일을 거친 것 포함). 파일 감시용 |
+| `Context::add_module(&module)` | `@이름` 모듈 등록 (기능 `derive` 와 함께 쓴다) |
 | `Context::set_loader(f)` / `clear_cache()` | 임포트 파일 읽는 방법 (기본: 파일 시스템) / 읽어 둔 파일 비우기 |
 | `Value::pointer("a.b.0")` | 결과 탐색 |
 
@@ -228,7 +235,55 @@ theme.daun:3:5: 순환 참조입니다
   참조 경로: a → b → a
 ```
 
-기능 플래그: `serde` (기본). 끄면 의존성이 없다.
+### Rust 타입과 함수를 DaUN 파일에 공개하기
+
+기능 `derive` 를 켜면 Rust 타입과 함수에서 스키마 단언을 만든다. 타입의 모양은 `Deserialize` 가 받는 모양과 같고, `///` 주석은 에디터에 보이는 설명이 된다.
+
+```rust,ignore
+/// 한 축으로 나열한다
+#[derive(serde::Deserialize, daun::Schema)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    /// 자식 사이 간격 (px)
+    #[serde(default)]
+    gap: f32,
+    width: Size,
+}
+
+/// 숫자(px)나 "fill"
+#[derive(daun::Schema)]
+#[daun(schema = "int | float | \"fill\"")]   // Deserialize 를 직접 짠 타입은 모양을 적는다
+struct Size(f32);
+
+/// 두 배로 만든다
+#[daun::function]
+fn twice(x: f64, times: Option<u32>) -> f64 { x * 2.0 * times.unwrap_or(1) as f64 }
+
+// 공개할 진입점만 모은다. 필드로 쓰인 타입은 따라온다.
+let module = daun::Module::new("app")
+    .document::<Row>("row")              // $$row: 문서 최상위의 gap, width
+    .placeholder::<Row>("layout")        // $$placeholders 안의 $layout
+    .functions(daun::functions![twice]); // $$functions 안의 twice: fn(int | float; int?) -> int | float
+
+let mut ctx = daun::Context::new();
+ctx.add_module(&module);   // 함수를 등록하고 (import "@app" "$$이름") 을 쓸 수 있게 한다
+module.write("daun")?;     // 에디터가 읽는 daun/app.daun
+```
+
+```daun
+#!DaUN s0.5.0
+$$:
+  ...(import "@app" "$$functions")
+  ...(import "@app" "$$row")
+gap: (twice 4)
+```
+
+- serde 속성 `rename`, `rename_all`, `rename_all_fields`, `default`, `skip`, `deny_unknown_fields`, `tag`, `untagged`, `transparent` 를 따른다. `deserialize_with`, `flatten` 처럼 모양을 알 수 없는 속성을 쓰면 `#[daun(schema = "…")]` 를 함께 적어야 한다.
+- 두 번 이상 쓰이거나 자기 안에 다시 나오는 타입은 `$$let` 에 Rust 타입 이름으로 한 번 적고, 한 번만 쓰이는 타입은 그 자리에 펼친다.
+- 키를 미리 알 수 없는 맵(`BTreeMap<String, T>`)은 `map` 이다.
+- 함수 뒤쪽의 `Option` 인자는 생략할 수 있다. 결과가 `Result` 면 `Err` 가 평가 오류가 된다.
+
+기능 플래그: `serde` (기본), `derive` (`serde` 포함). 둘 다 끄면 의존성이 없다.
 
 ## 에디터 지원
 
@@ -239,7 +294,7 @@ theme.daun:3:5: 순환 참조입니다
 - 정의로 이동: 경로의 칸마다 그 키로 간다. 앱이 넣는 값은 단언한 자리로 간다. 타입 정의로 이동하면 항상 단언한 자리로 간다.
 - 참조 찾기(작업 폴더 전체), 타입과 계산된 값 보기, 문서 개요, 색 구분.
 
-패치 파일은 원본을 알 수 없으므로 문법만 검사한다.
+패치 파일은 원본을 알 수 없으므로 문법만 검사한다. `@이름` 모듈은 임포트하는 파일에서 위로 올라가며 처음 찾은 `daun/이름.daun` 을 읽는다 (`Module::write("daun")` 으로 만든 파일).
 
 설치 (Nix 개발 셸 사용):
 
@@ -256,7 +311,9 @@ nix develop -c editors/build-zed.sh --install      # Zed 확장 설치
 
 ## 상태
 
-v0. 문법과 API 가 바뀔 수 있다. 오류 메시지는 한국어다.
+v0.5.0 (명세 s0.5.0). 1.0 전에는 문법과 API 가 바뀔 수 있다. 오류 메시지는 한국어다.
+
+명세 버전은 1.0 전에는 `s0.x.y`, 1.0 부터는 `sx.y` 로 매긴다. x(1.0 전에는 둘째 자리)는 이전 파일이 깨질 수 있는 변경, 마지막 자리는 기능 추가다. 구현은 x 가 같고 마지막 자리가 자기 것 이하인 파일을 읽는다. 여러 구현 버전이 같은 명세를 따를 수 있다.
 
 예시: [`examples/units.daun`](examples/units.daun) (게임 데이터), [`examples/theme.daun`](examples/theme.daun) (UI 테마)
 

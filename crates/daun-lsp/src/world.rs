@@ -9,7 +9,7 @@ use std::rc::Rc;
 use daun::ast::*;
 
 use crate::index::*;
-use crate::store::{File, Store};
+use crate::store::{resolve, File, Store};
 
 /// 한 번에 볼 파일들: 시작한 파일들과 그 임포트 전부
 pub struct World {
@@ -56,7 +56,7 @@ impl World {
             let f = self.files[i].clone();
             for n in Index::new(&f).nodes {
                 if let Some(p) = import_path(n) {
-                    let path = daun::resolve_import(Some(&f.path), p);
+                    let path = resolve(&f.path, p);
                     if !self.by_path.contains_key(&path) {
                         if let Ok(f) = store.get(&path) {
                             self.by_path.insert(path, self.files.len());
@@ -75,7 +75,7 @@ impl World {
 
     /// `file` 에서 임포트한 경로가 가리키는 파일
     pub fn imported(&self, file: usize, path: &str) -> Option<usize> {
-        self.file(&daun::resolve_import(Some(&self.files[file].path), path))
+        self.file(&resolve(&self.files[file].path, path))
     }
 }
 
@@ -226,7 +226,7 @@ impl<'a> Analysis<'a> {
         self.asserts[file].get_or_init(|| {
             let (mut own, mut spread) = (Vec::new(), Vec::new());
             for (i, d) in self.file(file).docs.iter().enumerate() {
-                for b in &d.schemas {
+                for b in d.schemas.iter().filter(|b| !b.is_let()) {
                     self.collect(file, &b.entries, (file, i), &mut own, &mut spread, 0);
                 }
             }
@@ -546,7 +546,7 @@ impl<'a> Analysis<'a> {
                 matches!(a.target, Target::Doc(..)) && a.path.len() == 1 && a.path[0] == name
             })
             .flat_map(|a| {
-                let leaves = Self::leaves(a.file, a.schema);
+                let leaves = self.leaves(a.file, a.schema);
                 leaves.into_iter().filter_map(|(f, s)| match &s.kind {
                     SchemaKind::Fn(s) => Some((a.at[0], f, &**s)),
                     _ => None,
@@ -584,25 +584,72 @@ impl<'a> Analysis<'a> {
         self.asserts(f).iter().filter(move |a| a.target == t)
     }
 
-    /// `A | B`, `A?`, 조건을 갈래로 나눈 스키마들
-    fn leaves(f: usize, s: &'a SchemaNode) -> Vec<(usize, &'a SchemaNode)> {
+    /// `A | B`, `A?`, 조건을 갈래로 나누고 `$$let` 의 이름을 정의로 바꾼 스키마들
+    fn leaves(&self, f: usize, s: &'a SchemaNode) -> Vec<(usize, &'a SchemaNode)> {
+        self.leaves_in(f, s, 0)
+    }
+
+    fn leaves_in(&self, f: usize, s: &'a SchemaNode, depth: usize) -> Vec<(usize, &'a SchemaNode)> {
         match &s.kind {
-            SchemaKind::Nullable(a) | SchemaKind::When(_, a) => Self::leaves(f, a),
-            SchemaKind::Union(all) => all.iter().flat_map(|a| Self::leaves(f, a)).collect(),
+            SchemaKind::Nullable(a) | SchemaKind::When(_, a) => self.leaves_in(f, a, depth),
+            SchemaKind::Union(all) => all
+                .iter()
+                .flat_map(|a| self.leaves_in(f, a, depth))
+                .collect(),
             SchemaKind::If(_, a, b) => {
-                let mut out = Self::leaves(f, a);
-                out.extend(Self::leaves(f, b));
+                let mut out = self.leaves_in(f, a, depth);
+                out.extend(self.leaves_in(f, b, depth));
                 out
             }
+            // 이름이 이름을 가리키는 순환에서도 끝난다
+            SchemaKind::Named(name) if depth < 16 => match self.named(f, name, 0) {
+                Some((g, def, _)) => self.leaves_in(g, def, depth + 1),
+                None => Vec::new(),
+            },
+            SchemaKind::Named(_) => Vec::new(),
             _ => vec![(f, s)],
         }
+    }
+
+    /// `file` 의 `$$let` 에서 `name` 을 정한 자리: (파일, 스키마, 이름 자리). 임포트한 `$$let` 도 따라간다.
+    pub fn named(
+        &self,
+        file: usize,
+        name: &str,
+        depth: usize,
+    ) -> Option<(usize, &'a SchemaNode, Place)> {
+        let blocks = self.file(file).docs.iter().flat_map(|d| &d.schemas);
+        for b in blocks.filter(|b| b.is_let()) {
+            for e in &b.entries {
+                match e {
+                    SchemaEntry::Field {
+                        key: SchemaKey::Path(p),
+                        schema,
+                        span,
+                        ..
+                    } if matches!(&p[..], [Seg::Key(k)] if k == name) => {
+                        let at = Self::place(file, (span.start, span.start + name.len()));
+                        return Some((file, schema, at));
+                    }
+                    SchemaEntry::Spread(SchemaSpread::Import(n)) if depth < 16 => {
+                        if let Some((g, _)) = self.imported_block(file, n) {
+                            if let Some(found) = self.named(g, name, depth + 1) {
+                                return Some(found);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 
     /// 값의 타입을 갈래로 나눈 것
     pub fn type_leaves(&self, vals: &[Val<'a>]) -> Vec<(usize, &'a SchemaNode)> {
         self.schemas(vals)
             .into_iter()
-            .flat_map(|(f, s)| Self::leaves(f, s))
+            .flat_map(|(f, s)| self.leaves(f, s))
             .collect()
     }
 
@@ -654,7 +701,7 @@ impl<'a> Analysis<'a> {
             },
             Val::Type(f, s) => {
                 let mut out = Vec::new();
-                for (f, s) in Self::leaves(*f, s) {
+                for (f, s) in self.leaves(*f, s) {
                     if let SchemaKind::Map(e) = &s.kind {
                         self.schema_members(f, e, &mut out);
                     }
@@ -1140,6 +1187,14 @@ impl<'a> Analysis<'a> {
                 out
             }
             What::Block => at(f, m.at, Vec::new()),
+            What::TypeName(name) => match self.named(f, name, 0) {
+                Some((g, def, place)) => Found {
+                    vals: vec![Val::Type(g, def)],
+                    defs: vec![place],
+                    types: Vec::new(),
+                },
+                None => Found::default(),
+            },
             What::Bind(s) => self.bound(f, s),
         }
     }

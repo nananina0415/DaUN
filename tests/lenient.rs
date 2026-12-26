@@ -2,9 +2,14 @@
 
 use daun::ast::{Entry, Key, NodeKind};
 
+/// 원본 파일 머리 줄을 붙인다
+fn src(s: &str) -> String {
+    format!("#!DaUN {}\n{s}", daun::SPEC_VERSION)
+}
+
 /// 첫 문서의 최상위 키들
-fn keys(src: &str) -> Vec<String> {
-    let (docs, _) = daun::parse_lenient(src);
+fn keys(text: &str) -> Vec<String> {
+    let (docs, _) = daun::parse_lenient(&src(text));
     let NodeKind::Map(entries) = &docs[0].body.kind else {
         panic!("맵이 아님: {:?}", docs[0].body)
     };
@@ -19,11 +24,11 @@ fn keys(src: &str) -> Vec<String> {
         })
         .collect()
 }
-fn errors(src: &str) -> Vec<(usize, usize)> {
-    daun::parse_lenient(src)
+fn errors(text: &str) -> Vec<(usize, usize)> {
+    daun::parse_lenient(&src(text))
         .1
         .iter()
-        .map(|e| (e.line, e.column))
+        .map(|e| (e.line - 1, e.column))
         .collect()
 }
 
@@ -66,7 +71,7 @@ fn 오류를_자리마다_하나씩_모은다() {
 #[test]
 fn 스키마_블록의_오류는_그_항목에만_미친다() {
     let src = "$$:\n  a: in\n  b:\n  c: { x: }\n  d: int |\n  e: int\n  ?\n  f: str\nz: 1\n";
-    let (docs, errs) = daun::parse_lenient(src);
+    let (docs, errs) = daun::parse_lenient(&self::src(src));
     let text = format!("{:?}", docs[0].schemas[0].entries);
     for k in ["\"a\"", "\"c\"", "\"d\"", "\"e\"", "\"f\""] {
         assert!(text.contains(k), "{k} 가 없음: {text}");

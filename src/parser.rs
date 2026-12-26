@@ -58,6 +58,8 @@ pub(crate) struct Parser<'s> {
     errors: Option<Vec<Error>>,
     /// 지금 들어와 있는 괄호 수 (오류 복구용)
     depth: usize,
+    /// `$$let` 블록을 읽는 중
+    in_let: bool,
 }
 
 impl<'s> Parser<'s> {
@@ -77,6 +79,7 @@ impl<'s> Parser<'s> {
             schema_names: HashSet::new(),
             errors: None,
             depth: 0,
+            in_let: false,
         }
     }
 
@@ -380,6 +383,10 @@ impl<'s> Parser<'s> {
     // ── 파일 / 문서 ────────────────────────────────────────────
 
     pub(crate) fn parse_file(&mut self) -> R<Vec<Document>> {
+        // 머리 줄은 `#` 로 시작하므로 이어서 읽을 때는 주석으로 건너뛴다
+        if let Err(e) = crate::header::expect_kind(self.src, self.patch) {
+            self.soft(e)?;
+        }
         let mut docs: Vec<Document> = Vec::new();
         self.skip_blank_lines();
         let mut label = None;

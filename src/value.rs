@@ -85,9 +85,19 @@ impl From<i64> for Value {
         Value::Int(v)
     }
 }
-impl From<i32> for Value {
-    fn from(v: i32) -> Self {
-        Value::Int(v.into())
+macro_rules! from_int {
+    ($($t:ty)*) => {$(
+        impl From<$t> for Value {
+            fn from(v: $t) -> Self {
+                Value::Int(v.into())
+            }
+        }
+    )*};
+}
+from_int!(i8 i16 i32 u8 u16 u32);
+impl From<f32> for Value {
+    fn from(v: f32) -> Self {
+        Value::Float(v.into())
     }
 }
 impl From<f64> for Value {
@@ -105,8 +115,13 @@ impl From<String> for Value {
         Value::Str(v)
     }
 }
-impl From<Vec<Value>> for Value {
-    fn from(v: Vec<Value>) -> Self {
-        Value::List(v)
+impl<T: Into<Value>> From<Vec<T>> for Value {
+    fn from(v: Vec<T>) -> Self {
+        Value::List(v.into_iter().map(Into::into).collect())
+    }
+}
+impl<T: Into<Value>> From<Option<T>> for Value {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Value::Null, Into::into)
     }
 }

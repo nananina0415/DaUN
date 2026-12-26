@@ -1,16 +1,30 @@
 use daun::{eval, eval_one, Context, Value};
 
-fn ok(src: &str) -> Value {
+/// 원본 파일 머리 줄을 붙인다
+fn src(s: &str) -> String {
+    format!("#!DaUN {}\n{s}", daun::SPEC_VERSION)
+}
+/// 머리 줄을 빼고 센 오류 위치 (원문의 첫 줄이 1)
+fn body(mut e: daun::Error) -> daun::Error {
+    if e.line > 0 {
+        e.line -= 1;
+    }
+    e
+}
+
+fn ok(text: &str) -> Value {
+    let src = &src(text);
     eval_one(src).unwrap_or_else(|e| panic!("평가 실패:\n{e}\n--- 소스 ---\n{src}"))
 }
 fn at<'a>(v: &'a Value, path: &str) -> &'a Value {
     v.pointer(path)
         .unwrap_or_else(|| panic!("경로 없음: {path} in {v:?}"))
 }
-fn err(src: &str) -> daun::Error {
+fn err(text: &str) -> daun::Error {
+    let src = &src(text);
     match eval_one(src) {
         Ok(v) => panic!("오류여야 하는데 성공: {v:?}\n--- 소스 ---\n{src}"),
-        Err(e) => e,
+        Err(e) => body(e),
     }
 }
 fn int(i: i64) -> Value {
@@ -89,7 +103,7 @@ fn key_order_is_kept() {
 
 #[test]
 fn multiple_documents() {
-    let docs = eval("a: 1\n---\na: 2\n---\n").unwrap();
+    let docs = eval(&src("a: 1\n---\na: 2\n---\n")).unwrap();
     assert_eq!(docs.len(), 3);
     assert_eq!(docs[1].get("a"), Some(&int(2)));
     assert_eq!(docs[2], Value::Map(vec![]));
@@ -309,8 +323,8 @@ fn_neg: (calc (abs -3) + 1)
 
 #[test]
 fn calc_is_sugar_for_prefix() {
-    let a = daun::parse("x: (calc a + b * 2)").unwrap();
-    let b = daun::parse("x: (+ a (* b 2))").unwrap();
+    let a = daun::parse(&src("x: (calc a + b * 2)")).unwrap();
+    let b = daun::parse(&src("x: (+ a (* b 2))")).unwrap();
     // 위치(span)만 다르고 구조는 같다
     fn shape(n: &daun::ast::Node) -> String {
         use daun::ast::NodeKind::*;
@@ -447,12 +461,12 @@ fn params_and_defaults() {
     let mut ctx = Context::new();
     ctx.set_param("difficulty", 2.0);
     let v = ctx
-        .eval_one("hp: (int 100 * $difficulty)\nhard: (default $hardcore false)\nd: (default $difficulty 9)")
+        .eval_one(&src("hp: (int 100 * $difficulty)\nhard: (default $hardcore false)\nd: (default $difficulty 9)"))
         .unwrap();
     assert_eq!(at(&v, "hp"), &int(200));
     assert_eq!(at(&v, "hard"), &Value::Bool(false));
     assert_eq!(at(&v, "d"), &float(2.0));
-    let e = Context::new().eval_one("a: $missing").unwrap_err();
+    let e = Context::new().eval_one(&src("a: $missing")).unwrap_err();
     assert!(e.message.contains("$missing"), "{e}");
 }
 
@@ -463,13 +477,15 @@ fn host_functions() {
         [Value::Int(i)] => Ok(Value::Int(i * 2)),
         _ => Err("정수 하나".into()),
     });
-    let v = ctx.eval_one("a: (twice 21)\nb: { c: (twice @a) }").unwrap();
+    let v = ctx
+        .eval_one(&src("a: (twice 21)\nb: { c: (twice @a) }"))
+        .unwrap();
     assert_eq!(at(&v, "a"), &int(42));
     assert_eq!(at(&v, "b.c"), &int(84));
-    let e = ctx.eval_one("a: (twice 1.5)").unwrap_err();
+    let e = ctx.eval_one(&src("a: (twice 1.5)")).unwrap_err();
     assert!(e.message.contains("twice: 정수 하나"), "{e}");
     assert!(Context::new()
-        .eval_one("a: (nope 1)")
+        .eval_one(&src("a: (nope 1)"))
         .unwrap_err()
         .message
         .contains("'nope'"));
@@ -507,16 +523,14 @@ fn deserialize_struct() {
         right: Vec<String>,
         label: Option<String>,
     }
-    let bar: Bar = daun::from_str(
-        r#"
+    let bar: Bar = daun::from_str(&src(r#"
 _base: 0.5
 height: 32
 opacity: (calc @_base + 0.1)
 position: "top"
 right: ["tray", "clock"]
 label: null
-"#,
-    )
+"#))
     .unwrap();
     assert_eq!(bar.height, 32);
     assert!((bar.opacity - 0.6).abs() < 1e-6);
@@ -524,9 +538,9 @@ label: null
     assert_eq!(bar.right, ["tray", "clock"]);
     assert_eq!(bar.label, None);
 
-    let e = daun::from_str::<Bar>(
+    let e = daun::from_str::<Bar>(&src(
         "height: (calc 30 + 2)\nopacity: 1\nposition: \"top\"\nright: []\nlabel: null",
-    )
+    ))
     .unwrap_err();
     assert!(
         e.message.contains("float"),
@@ -548,16 +562,14 @@ fn deserialize_single_key_map_enum() {
     struct Doc {
         items: Vec<Layout>,
     }
-    let d: Doc = daun::from_str(
-        r#"
+    let d: Doc = daun::from_str(&src(r#"
 items:
   - grid: { cells: [12, 4] }
   - layer: ["a", "b"]
   - pair: [1, 2]
   - "empty"
   - empty: null
-"#,
-    )
+"#))
     .unwrap();
     assert_eq!(
         d.items,
@@ -570,9 +582,9 @@ items:
         ]
     );
 
-    let e = daun::from_str::<Doc>("items:\n  - grid: {}\n    layer: []").unwrap_err();
+    let e = daun::from_str::<Doc>(&src("items:\n  - grid: {}\n    layer: []")).unwrap_err();
     assert!(e.message.contains("키 하나짜리"), "{e}");
-    let e = daun::from_str::<Doc>("items:\n  - tile: {}").unwrap_err();
+    let e = daun::from_str::<Doc>(&src("items:\n  - tile: {}")).unwrap_err();
     assert!(e.message.contains("tile"), "{e}");
 }
 
@@ -590,12 +602,14 @@ fn param_paths() {
         ]),
     );
     let v = ctx
-        .eval_one("a: $theme.color.accent\nb: (calc $theme.space.2 * 2)\nc: (default $props.x 1)")
+        .eval_one(&src(
+            "a: $theme.color.accent\nb: (calc $theme.space.2 * 2)\nc: (default $props.x 1)",
+        ))
         .unwrap();
     assert_eq!(at(&v, "a"), &s("#336699"));
     assert_eq!(at(&v, "b"), &float(16.0));
     assert_eq!(at(&v, "c"), &int(1));
-    let e = ctx.eval_one("a: $theme.color.nope").unwrap_err();
+    let e = ctx.eval_one(&src("a: $theme.color.nope")).unwrap_err();
     assert!(e.message.contains("nope"), "{e}");
 }
 
@@ -606,7 +620,8 @@ fn value_is_deserializable() {
         props: Value,
         args: Vec<Value>,
     }
-    let h: Holder = daun::from_str("props: { a: 1, b: [true, null] }\nargs: [\"x\", 2.5]").unwrap();
+    let h: Holder =
+        daun::from_str(&src("props: { a: 1, b: [true, null] }\nargs: [\"x\", 2.5]")).unwrap();
     assert_eq!(
         h.props,
         Value::Map(vec![
@@ -622,9 +637,9 @@ fn value_is_deserializable() {
 
 // ── 문서 레이블 ──────────────────────────────────────────────
 
-fn labeled(src: &str) -> Vec<(Option<String>, Value)> {
+fn labeled(text: &str) -> Vec<(Option<String>, Value)> {
     Context::new()
-        .eval_labeled(src)
+        .eval_labeled(&self::src(text))
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -654,7 +669,7 @@ all: @@tokens
 
 #[test]
 fn 밑줄_레이블_문서는_결과에서_빠지고_참조는_된다() {
-    let v = eval("--- _shared\nradius: 8\n---\nr: @@_shared.radius").unwrap();
+    let v = eval(&src("--- _shared\nradius: 8\n---\nr: @@_shared.radius")).unwrap();
     assert_eq!(v.len(), 1);
     assert_eq!(at(&v[0], "r"), &int(8));
 }
@@ -686,7 +701,7 @@ fn 리스트_문서도_레이블로_참조한다() {
 
 #[test]
 fn 문서_사이_순환은_경로와_함께_오류다() {
-    let e = eval("--- a\nx: @@b.y\n--- b\ny: @@a.x").unwrap_err();
+    let e = eval(&src("--- a\nx: @@b.y\n--- b\ny: @@a.x")).unwrap_err();
     assert!(e.message.contains("순환"), "{e}");
     let chain = e.chain.join(" → ");
     assert!(chain.contains("a.x") && chain.contains("b.y"), "{chain}");
@@ -694,18 +709,19 @@ fn 문서_사이_순환은_경로와_함께_오류다() {
 
 #[test]
 fn 없는_레이블과_겹치는_레이블은_오류다() {
-    let e = eval("--- a\nx: 1\n---\ny: @@nope.x").unwrap_err();
+    let e = eval(&src("--- a\nx: 1\n---\ny: @@nope.x")).unwrap_err();
     assert!(
         e.message.contains("'nope'") && e.message.contains("a"),
         "{e}"
     );
-    let e = eval("--- a\nx: 1\n--- a\ny: 2").unwrap_err();
+    let e = eval(&src("--- a\nx: 1\n--- a\ny: 2")).unwrap_err();
     assert!(e.message.contains("이미 있습니다"), "{e}");
-    assert_eq!(e.line, 3);
+    // 머리 줄까지 센 줄
+    assert_eq!(e.line, 4);
 }
 
 #[test]
 fn 레이블_뒤에는_주석만_올_수_있다() {
-    assert!(eval("--- a # 토큰\nx: 1").is_ok());
-    assert!(eval("--- a b\nx: 1").is_err());
+    assert!(eval(&src("--- a # 토큰\nx: 1")).is_ok());
+    assert!(eval(&src("--- a b\nx: 1")).is_err());
 }

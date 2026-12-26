@@ -27,7 +27,15 @@ pub(super) enum Ty {
     Union(Vec<Ty>),
     Nullable(Box<Ty>),
     Fn(Rc<FnTy>),
+    /// `$$let` 의 이름. 정한 파일 기준으로 찾는다.
+    Named {
+        name: String,
+        file: usize,
+    },
 }
+
+/// 이름 붙인 타입을 따라 들어갈 수 있는 깊이
+const NAMED_DEPTH: usize = 200;
 
 #[derive(Debug, PartialEq)]
 pub(super) struct FieldTy {
@@ -81,7 +89,8 @@ impl FnTy {
 impl Ty {
     fn has_fn(&self) -> bool {
         match self {
-            Ty::Basic(_) | Ty::Literal(_) => false,
+            // `$$let` 에는 함수 타입을 쓸 수 없다
+            Ty::Basic(_) | Ty::Literal(_) | Ty::Named { .. } => false,
             Ty::Map { fields, .. } => fields.iter().any(|f| f.ty.has_fn()),
             Ty::List(t) | Ty::Nullable(t) => t.has_fn(),
             Ty::Union(all) => all.iter().any(Ty::has_fn),
@@ -106,6 +115,7 @@ impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Ty::Basic(t) => f.write_str(t.name()),
+            Ty::Named { name, .. } => f.write_str(name),
             Ty::Literal(l) => write!(f, "{l}"),
             Ty::Map { fields, open } => {
                 let mut all: Vec<String> = fields
@@ -301,6 +311,7 @@ fn spread_dynamic(s: &SchemaSpread) -> bool {
 fn schema_dynamic(s: &SchemaNode) -> bool {
     match &s.kind {
         SchemaKind::Type(_)
+        | SchemaKind::Named(_)
         | SchemaKind::Literal(_)
         | SchemaKind::Nothing
         | SchemaKind::Invalid => false,
@@ -438,7 +449,7 @@ impl<'a> Ev<'a, '_> {
 
     fn collect(&self, i: usize, only_static: bool) -> R<Vec<Assert>> {
         let mut out = Vec::new();
-        for b in self.docs[i].schemas {
+        for b in self.docs[i].schemas.iter().filter(|b| !b.is_let()) {
             let mut fields = Vec::new();
             self.in_doc(i, || {
                 self.entries(&b.entries, &None, true, only_static, &mut fields)
@@ -710,6 +721,19 @@ impl<'a> Ev<'a, '_> {
         let all = |l: &'a [SchemaNode]| l.iter().map(must).collect::<R<Vec<Ty>>>();
         Ok(Some(match &s.kind {
             SchemaKind::Type(t) => Ty::Basic(*t),
+            SchemaKind::Named(name) => {
+                let file = s.span.file;
+                if self.named_def(file, name, 0)?.is_none() {
+                    return Err(self.err(
+                        s.span,
+                        format!("타입 '{name}' 이 없습니다 ($$let 에서 이름을 정합니다)"),
+                    ));
+                }
+                Ty::Named {
+                    name: name.clone(),
+                    file,
+                }
+            }
             SchemaKind::Literal(t) => Ty::Literal(t.clone()),
             SchemaKind::Invalid => return Err(self.err(s.span, "읽지 못한 스키마입니다")),
             SchemaKind::Map(entries) => {
@@ -768,6 +792,81 @@ impl<'a> Ev<'a, '_> {
                 return self.ty(if self.cond(c, env, &None)? { a } else { b }, env)
             }
         }))
+    }
+
+    /// `file` 의 `$$let` 에서 `name` 을 정한 자리: (문서, 스키마). 임포트한 `$$let` 도 따라간다.
+    fn named_def(
+        &self,
+        file: usize,
+        name: &str,
+        depth: usize,
+    ) -> R<Option<(usize, &'a SchemaNode)>> {
+        for d in self.file_docs[file].clone() {
+            for b in self.docs[d].schemas.iter().filter(|b| b.is_let()) {
+                for e in &b.entries {
+                    match e {
+                        SchemaEntry::Field {
+                            key: SchemaKey::Path(p),
+                            schema,
+                            ..
+                        } if matches!(&p[..], [Seg::Key(k)] if k == name) => {
+                            return Ok(Some((d, schema)));
+                        }
+                        SchemaEntry::Spread(SchemaSpread::Import(n)) if depth < 16 => {
+                            let NodeKind::Call { args, .. } = &n.kind else {
+                                continue;
+                            };
+                            let NodeKind::Str(path) = &args[0].kind else {
+                                continue;
+                            };
+                            let Some(&f) = self.edges.get(&(n.span.file, path.clone())) else {
+                                continue;
+                            };
+                            if let Some(found) = self.named_def(f, name, depth + 1)? {
+                                return Ok(Some(found));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `$$let` 의 이름이 가리키는 타입. 다른 이름을 그대로 가리키면 끝까지 따라간다.
+    fn named_ty(&self, file: usize, name: &str) -> R<Rc<Ty>> {
+        let key = (file, name.to_string());
+        if let Some(t) = self.named.borrow().get(&key) {
+            return Ok(t.clone());
+        }
+        let mut seen = vec![key.clone()];
+        let (mut file, mut name) = (file, name.to_string());
+        let ty = loop {
+            let (d, s) = self
+                .named_def(file, &name, 0)?
+                .expect("타입을 만들 때 이름이 있는지 확인했다");
+            let ty = self
+                .in_doc(d, || self.ty(s, &None))?
+                .ok_or_else(|| self.err(s.span, "조건이 거짓이라 타입이 없습니다"))?;
+            if ty.has_fn() {
+                return Err(self.err(s.span, "$$let 에는 함수 타입을 쓸 수 없습니다"));
+            }
+            match ty {
+                Ty::Named { name: n, file: f } => {
+                    if seen.contains(&(f, n.clone())) {
+                        return Err(
+                            self.err(s.span, format!("타입 '{n}' 이 자기 자신을 가리킵니다"))
+                        );
+                    }
+                    seen.push((f, n.clone()));
+                    (file, name) = (f, n);
+                }
+                other => break Rc::new(other),
+            }
+        };
+        self.named.borrow_mut().insert(key, ty.clone());
+        Ok(ty)
     }
 
     fn file_scope(&self, file: usize) -> R<Rc<FileScope>> {
@@ -1004,6 +1103,17 @@ impl<'a> Ev<'a, '_> {
         };
         self.cost(1, Span::default())?;
         match (ty, v) {
+            (Ty::Named { name, file }, _) => {
+                let t = self.named_ty(*file, name)?;
+                let depth = self.named_depth.get();
+                if depth >= NAMED_DEPTH {
+                    return no(path, format!("타입 {name} 을 너무 깊이 따라 들어갔습니다"));
+                }
+                self.named_depth.set(depth + 1);
+                let m = self.mismatch(v, &t, path);
+                self.named_depth.set(depth);
+                m
+            }
             (Ty::Basic(t), _) if t.name() == tname(v) => Ok(None),
             (Ty::Literal(l), _) => {
                 let same = match (l, v) {

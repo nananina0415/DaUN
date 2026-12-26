@@ -11,7 +11,7 @@ use crate::builtins::builtin;
 use crate::cases::missing;
 use crate::index::*;
 use crate::show;
-use crate::store::{scan, File, Store};
+use crate::store::{resolve, scan, File, Store};
 use crate::text::{error_offset, path_uri, range};
 use crate::world::*;
 
@@ -30,7 +30,12 @@ impl Ide {
     fn check(&self, file: &File) -> Checked {
         let mut ctx = Context::new();
         let store = self.store.clone();
-        ctx.set_loader(move |p| store.borrow().get(p).map(|f| f.src.clone()));
+        let base = file.path.clone();
+        // `@이름` 은 검사하는 파일 쪽의 모듈 폴더에서 찾는다
+        ctx.set_loader(move |p| {
+            let p = resolve(&base, p);
+            store.borrow().get(&p).map(|f| f.src.clone())
+        });
         ctx.check(&file.path, &file.src)
     }
 
@@ -49,7 +54,8 @@ impl Ide {
         let index = Index::new(file);
         let mut out: Vec<Diagnostic> = Vec::new();
         for e in errors {
-            let elsewhere = e.file.as_deref().filter(|f| *f != path);
+            let real = e.file.as_deref().map(|f| resolve(path, f));
+            let elsewhere = real.as_deref().filter(|f| *f != path);
             let mut message = match elsewhere {
                 // 임포트한 파일의 오류는 임포트한 자리에 보인다
                 Some(f) => format!(
@@ -207,7 +213,7 @@ impl Ide {
                     );
                 } else {
                     for s in host_types(&a, 0, name) {
-                        parts.push(code(&format!("{name}: {s}")));
+                        parts.push(code(&show::typed(name, &s)));
                     }
                 }
             }
@@ -239,7 +245,7 @@ impl Ide {
                 };
                 let ty = show::type_of(&a, &found.vals);
                 if let Some(t) = &ty {
-                    text.push_str(&format!(": {t}"));
+                    text = show::typed(&text, t);
                 }
                 if let Some(v) = self.value_of(&a, &found.vals) {
                     text.push_str(&format!(" = {v}"));
@@ -260,6 +266,26 @@ impl Ide {
             parts.extend(show::comment(f, p));
             if p.file != 0 {
                 parts.push(format!("`{}`", relative(path, &f.path)));
+            }
+        }
+        // 직접 쓴 키에는 단언에 적은 설명도 보인다
+        if let (Some(_), Some(p)) = (found.defs.first(), found.types.first()) {
+            parts.extend(show::comment(a.file(p.file), *p));
+        }
+        // 타입이 $$let 의 이름이면 그 정의와 설명
+        if !matches!(m.what, What::TypeName(_)) {
+            let mut shown = Vec::new();
+            for (f, s) in a.schemas(&found.vals) {
+                let Some(name) = named_in(s) else { continue };
+                let Some((g, def, at)) = a.named(f, name, 0) else {
+                    continue;
+                };
+                if shown.contains(&at) {
+                    continue;
+                }
+                shown.push(at);
+                parts.push(code(&show::typed(name, &show::schema(a.file(g), def))));
+                parts.extend(show::comment(a.file(g), at));
             }
         }
         Some((parts.join("\n\n"), at))
@@ -349,6 +375,15 @@ fn missing_arms(world: &World) -> Vec<Diagnostic> {
         });
     }
     out
+}
+
+/// `A`, `A?`, `[A]` 의 이름 `A`
+fn named_in(s: &SchemaNode) -> Option<&str> {
+    match &s.kind {
+        SchemaKind::Named(n) => Some(n),
+        SchemaKind::Nullable(a) | SchemaKind::List(a) => named_in(a),
+        _ => None,
+    }
 }
 
 /// `host` 함수의 타입을 쓴 그대로

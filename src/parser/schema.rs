@@ -41,6 +41,30 @@ impl Parser<'_> {
         }
         self.skip_spaces();
         self.expect(b':', "$$ 블록은 $$: 또는 $$이름: 으로 씁니다")?;
+        let is_let = name.as_deref() == Some(LET_BLOCK);
+        self.in_let = is_let;
+        let entries = self.schema_block_body(indent, start);
+        self.in_let = false;
+        let entries = entries?;
+        if is_let {
+            for e in &entries {
+                if let Some(at) = not_type_name(e) {
+                    self.soft(self.err(
+                        at,
+                        "$$let 에는 '대문자로 시작하는 이름: 스키마' 나 ...(import \"경로\" \"$$let\") 만 씁니다",
+                    ))?;
+                }
+            }
+        }
+        self.schemas.push(SchemaBlock {
+            name,
+            entries,
+            span,
+        });
+        Ok(())
+    }
+
+    fn schema_block_body(&mut self, indent: usize, start: usize) -> R<Vec<SchemaEntry>> {
         let entries = if self.rest_blank() {
             let ind = self.schema_indent(indent, start)?;
             self.schema_block_map(ind, true)?
@@ -52,12 +76,7 @@ impl Parser<'_> {
         } else {
             return Err(self.err(self.pos, "$$ 블록에는 '대상: 스키마' 를 씁니다"));
         };
-        self.schemas.push(SchemaBlock {
-            name,
-            entries,
-            span,
-        });
-        Ok(())
+        Ok(entries)
     }
 
     /// `키:` 뒤가 빈 줄일 때 다음 줄부터의 블록으로 넘어가 들여쓰기를 돌려준다
@@ -251,6 +270,18 @@ impl Parser<'_> {
                 if !named {
                     return Err(self.err(start, "사용법: ...(import \"경로\" \"$$이름\")"));
                 }
+                let NodeKind::Call { args, .. } = &node.kind else {
+                    unreachable!("위에서 확인했다")
+                };
+                let types = matches!(&args[1].kind, NodeKind::Str(n) if n[2..] == *LET_BLOCK);
+                if types != self.in_let {
+                    let message = if types {
+                        "$$let 은 $$let 블록 안에서만 펼칩니다"
+                    } else {
+                        "$$let 블록에는 다른 $$let 만 펼칠 수 있습니다"
+                    };
+                    return Err(self.err(start, message));
+                }
                 return Ok(SchemaSpread::Import(node));
             }
             "when" => {
@@ -412,11 +443,13 @@ impl Parser<'_> {
                     self.schema_fn(start, flow)?
                 } else if let Some(t) = BasicType::ALL.into_iter().find(|t| t.name() == w) {
                     SchemaKind::Type(t)
+                } else if w.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    SchemaKind::Named(w.to_string())
                 } else {
                     let known = BasicType::ALL.map(BasicType::name).join(", ");
                     self.soft(self.err(
                         start,
-                        format!("알 수 없는 타입 '{w}' 입니다 (타입: {known}, fn(…) -> …). 문자열 값이면 따옴표로 감싸세요: \"{w}\""),
+                        format!("알 수 없는 타입 '{w}' 입니다 (타입: {known}, $$let 에서 정한 대문자 이름, fn(…) -> …). 문자열 값이면 따옴표로 감싸세요: \"{w}\""),
                     ))?;
                     SchemaKind::Invalid
                 }
@@ -565,4 +598,35 @@ impl Parser<'_> {
             result,
         })))
     }
+}
+
+/// `$$let` 의 항목이 타입 이름 정의가 아니면 그 자리
+fn not_type_name(e: &SchemaEntry) -> Option<usize> {
+    match e {
+        SchemaEntry::Field {
+            key: SchemaKey::Path(p),
+            optional: false,
+            ..
+        } if matches!(&p[..], [Seg::Key(k)] if is_type_name(k)) => None,
+        SchemaEntry::Field { span, .. } => Some(span.start),
+        // 펼칠 수 있는 것이 $$let 임포트뿐인지는 읽을 때 확인했다
+        SchemaEntry::Spread(SchemaSpread::Import(_)) => None,
+        SchemaEntry::Spread(s) => Some(spread_start(s)),
+        SchemaEntry::Open(s) => Some(s.start),
+    }
+}
+
+fn spread_start(s: &SchemaSpread) -> usize {
+    let block = SchemaBlock {
+        name: None,
+        entries: vec![SchemaEntry::Spread(s.clone())],
+        span: Span::default(),
+    };
+    let exprs = block.exprs();
+    exprs.iter().map(|n| n.span.start).min().unwrap_or(0)
+}
+
+/// `$$let` 에서 정할 수 있는 이름: 대문자로 시작하는 식별자
+pub(crate) fn is_type_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_uppercase()) && s.bytes().all(is_ident_char)
 }

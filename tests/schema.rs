@@ -4,17 +4,32 @@ use std::collections::HashMap;
 
 use daun::{Context, Error, Value};
 
+/// 원본 파일 머리 줄을 붙인다
+fn src(s: &str) -> String {
+    format!("#!DaUN {}\n{s}", daun::SPEC_VERSION)
+}
+/// 머리 줄을 빼고 센 오류 위치 (원문의 첫 줄이 1)
+fn body(mut e: daun::Error) -> daun::Error {
+    if e.line > 0 {
+        e.line -= 1;
+    }
+    e
+}
+
 fn files(list: &[(&str, &str)]) -> Context {
-    let map: HashMap<String, String> = list
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+    let map: HashMap<String, String> = list.iter().map(|(k, v)| (k.to_string(), src(v))).collect();
     let mut ctx = Context::new();
     ctx.set_loader(move |p| map.get(p).cloned().ok_or_else(|| "없는 파일".to_string()));
     ctx
 }
-fn run(ctx: &Context, src: &str) -> Result<Value, Error> {
-    ctx.eval_named("main.daun", src).map(|mut d| d.remove(0).1)
+/// 패치 파일 머리 줄을 붙인다
+fn patch_src(s: &str) -> String {
+    format!("#!DaUN {} patch\n{s}", daun::SPEC_VERSION)
+}
+fn run(ctx: &Context, text: &str) -> Result<Value, Error> {
+    ctx.eval_named("main.daun", &src(text))
+        .map(|mut d| d.remove(0).1)
+        .map_err(body)
 }
 fn ok(src: &str) -> Value {
     ok_in(&Context::new(), src)
@@ -68,7 +83,7 @@ fn 모양이_다르면_값의_자리와_단언의_자리를_알려준다() {
     let e = err("abc: \"x\"\n$$:\n  abc: int");
     assert_eq!((e.line, e.column), (1, 6));
     has(&e, "abc: 단언은 int 인데 값은 str \"x\" 입니다");
-    has(&e, "단언: main.daun:3:3");
+    has(&e, "단언: main.daun:4:3");
     let e = err("--- a\nm: { x: [1, true] }\n$$:\n  m: { x: [int] }");
     assert_eq!((e.line, e.column), (2, 13));
     has(&e, "a.m.x.1:");
@@ -110,10 +125,12 @@ fn 맵_스키마는_키가_있어야_하고_경로는_없어도_된다() {
 #[test]
 fn 단언은_문서마다_따로다() {
     let ctx = Context::new();
-    let r = ctx.eval("--- a\nx: 1\n$$:\n  x: int\n--- b\nx: \"s\"");
+    let r = ctx.eval(&src("--- a\nx: 1\n$$:\n  x: int\n--- b\nx: \"s\""));
     assert_eq!(r.unwrap().len(), 2);
     let e = ctx
-        .eval("--- a\nx: 1\n$$:\n  x: int\n--- b\nx: \"s\"\n$$:\n  x: int")
+        .eval(&src(
+            "--- a\nx: 1\n$$:\n  x: int\n--- b\nx: \"s\"\n$$:\n  x: int",
+        ))
         .unwrap_err();
     has(&e, "b.x:");
 }
@@ -249,7 +266,7 @@ fn 블록을_둘_수_없는_자리() {
         "이미 있습니다",
     );
     let e = Context::new()
-        .eval_patched(("b", "a: 1"), &[("p", "$$:\n  a: int")])
+        .eval_patched(("b", &src("a: 1")), &[("p", &patch_src("$$:\n  a: int"))])
         .unwrap_err();
     has(&e, "패치");
 }
@@ -257,7 +274,9 @@ fn 블록을_둘_수_없는_자리() {
 #[test]
 fn 패치한_값도_원본의_단언으로_검사한다() {
     let base = "font: { size: 14 }\n$$:\n  font.size: int";
-    let run = |p: &str| Context::new().eval_patched(("b.daun", base), &[("p.daun", p)]);
+    let base = src(base);
+    let run =
+        |p: &str| Context::new().eval_patched(("b.daun", &base), &[("p.daun", &patch_src(p))]);
     run("font: { size: 16 }").unwrap();
     let e = run("font: { size: (calc self * 1.5) }").unwrap_err();
     has(&e, "font.size:");
@@ -413,7 +432,7 @@ fn 임포트한_단언은_따로_적용하지_않아도_유효하다() {
     );
     let e = err_in(&ctx, &format!("{head}point: {{ x: 1 }}"));
     has(&e, "키 'y' 가 없습니다");
-    has(&e, "단언: types.daun:3:3");
+    has(&e, "단언: types.daun:4:3");
     assert_eq!(e.file.as_deref(), Some("main.daun"));
     has(&err_in(&ctx, &format!("{head}c: (count \"x\")")), "count:");
     ctx.set_param("theme", theme(s("x")));
@@ -464,7 +483,10 @@ fn 임포트한_문서는_그_파일의_단언으로_검사한다() {
 fn 임포트_목록에_타입_파일도_들어간다() {
     let ctx = files(&[("types.daun", TYPES)]);
     let src = "$$:\n  ...(import \"types.daun\" \"$$types\")";
-    assert_eq!(ctx.imports(Some("main.daun"), src).unwrap(), ["types.daun"]);
+    assert_eq!(
+        ctx.imports(Some("main.daun"), &self::src(src)).unwrap(),
+        ["types.daun"]
+    );
 }
 
 // ── 조건, 반복 ───────────────────────────────────────────────
@@ -524,4 +546,99 @@ fn 명세의_예시() {
         }
         assert!(n > 0, "{name} 에서 예시를 찾지 못했다");
     }
+}
+
+// ── 이름 붙인 타입 ($$let) ───────────────────────────────────
+
+#[test]
+fn 이름_붙인_타입으로_단언한다() {
+    let types =
+        "$$let:\n  # 크기\n  Size: int | \"fill\"\n  Box: { w: Size, h?: Size, kids?: [Box] }\n";
+    ok(&format!(
+        "{types}b: {{ w: 1, kids: [{{ w: \"fill\", h: 2 }}] }}\n$$:\n  b: Box"
+    ));
+    let e = err(&format!(
+        "{types}b: {{ w: 1, kids: [{{ w: \"wide\" }}] }}\n$$:\n  b: Box"
+    ));
+    has(
+        &e,
+        "b.kids.0.w: 단언은 int | \"fill\" 인데 값은 str \"wide\"",
+    );
+    // $$let 은 결과에 나가지 않고 단언 대상도 아니다
+    assert_eq!(ok(&format!("{types}Size: \"x\"")), map(&[("Size", s("x"))]));
+    // match 의 패턴에도 쓴다
+    let v = ok(&format!("{types}a: (match \"fill\" Size -> 1 else -> 2)"));
+    assert_eq!(v.get("a"), Some(&Value::Int(1)));
+}
+
+#[test]
+fn 다른_파일의_타입을_임포트한다() {
+    let ctx = files(&[
+        ("t.daun", "$$let:\n  Size: int | \"fill\"\n  Pair: [Size]\n"),
+        (
+            "u.daun",
+            "$$let:\n  ...(import \"t.daun\" \"$$let\")\n$$ui:\n  w: Size\n",
+        ),
+    ]);
+    let head = "$$let:\n  ...(import \"t.daun\" \"$$let\")\n";
+    ok_in(&ctx, &format!("{head}a: [1, \"fill\"]\n$$:\n  a: Pair"));
+    has(
+        &err_in(&ctx, &format!("{head}a: [true]\n$$:\n  a: Pair")),
+        "a.0:",
+    );
+    // 임포트한 블록 안의 이름은 그 블록을 쓴 파일 기준으로 찾는다
+    let ui = "$$:\n  ...(import \"u.daun\" \"$$ui\")\n";
+    ok_in(&ctx, &format!("{ui}w: \"fill\""));
+    has(&err_in(&ctx, &format!("{ui}w: 1.5")), "w:");
+}
+
+#[test]
+fn 잘못_쓴_타입_이름은_오류다() {
+    has(&err("a: 1\n$$:\n  a: Nope"), "타입 'Nope' 이 없습니다");
+    has(&err("$$let:\n  size: int"), "$$let 에는");
+    has(&err("$$let:\n  A?: int"), "? 를 붙이지 않습니다");
+    has(&err("$$let:\n  $a: int"), "$$let 에는");
+    has(
+        &err("$$let:\n  A: B\n  B: A\na: 1\n$$:\n  a: A"),
+        "자기 자신을 가리킵니다",
+    );
+    has(
+        &err("$$let:\n  F: fn(int) -> int\na: 1\n$$:\n  a: F"),
+        "함수 타입",
+    );
+    has(
+        &err("$$:\n  ...(import \"t.daun\" \"$$let\")"),
+        "$$let 블록 안에서만",
+    );
+    has(
+        &err("$$let:\n  ...(import \"t.daun\" \"$$t\")"),
+        "다른 $$let 만",
+    );
+    has(
+        &err("$$let:\n  A: int\n--- b\n$$let:\n  B: int"),
+        "이미 있습니다",
+    );
+}
+
+// ── 파일 머리 ────────────────────────────────────────────────
+
+#[test]
+fn 원본과_패치는_머리_줄로_구분한다() {
+    let e = Context::new().eval_one("a: 1").unwrap_err();
+    has(&e, "첫 줄에 파일 머리");
+    let e = Context::new().eval_one(&patch_src("a: 1")).unwrap_err();
+    has(&e, "패치 파일입니다");
+    let e = Context::new()
+        .eval_patched(("b", &src("a: 1")), &[("p", &src("a: 2"))])
+        .unwrap_err();
+    has(&e, "patch 를 붙입니다");
+    assert_eq!(e.file.as_deref(), Some("p"));
+    let ctx = files(&[]);
+    let mut ctx = ctx;
+    ctx.set_loader(|_| Ok("a: 1".into()));
+    let e = ctx
+        .eval_named("main.daun", &src("x: (import \"t.daun\")"))
+        .unwrap_err();
+    has(&e, "첫 줄에 파일 머리");
+    assert_eq!(e.file.as_deref(), Some("t.daun"));
 }

@@ -1,3 +1,4 @@
+#!DaUN s0.5.0
 # UI 테마 예시. oklch, tone, mix 는 애플리케이션이 등록하는 호스트 함수라고 가정한다.
 
 meta: { name: "violet-night", mode: "dark" }

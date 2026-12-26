@@ -276,6 +276,8 @@ impl<'a, 'c> Ev<'a, 'c> {
             scopes: files.iter().map(|_| RefCell::new(None)).collect(),
             checking,
             deciding: Cell::new(false),
+            named: RefCell::new(HashMap::new()),
+            named_depth: Cell::new(0),
         }
     }
 }
@@ -318,6 +320,10 @@ struct Ev<'a, 'c> {
     checking: Option<check::Checking<'a>>,
     /// `match` 의 갈래를 고르는 중. 모르는 값이 있으면 맞는 것으로 치지 않는다.
     deciding: Cell<bool>,
+    /// (정한 파일, 이름) → `$$let` 의 타입
+    named: RefCell<HashMap<(usize, String), Rc<schema::Ty>>>,
+    /// 이름 붙인 타입을 따라 들어간 깊이
+    named_depth: Cell<usize>,
 }
 
 impl Drop for Ev<'_, '_> {

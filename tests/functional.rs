@@ -2,16 +2,30 @@
 
 use daun::{eval_one, Context, Value};
 
+/// 원본 파일 머리 줄을 붙인다
+fn src(s: &str) -> String {
+    format!("#!DaUN {}\n{s}", daun::SPEC_VERSION)
+}
+/// 머리 줄을 빼고 센 오류 위치 (원문의 첫 줄이 1)
+fn body(mut e: daun::Error) -> daun::Error {
+    if e.line > 0 {
+        e.line -= 1;
+    }
+    e
+}
+
 /// `x` 의 계산 결과
-fn x(src: &str) -> Value {
+fn x(text: &str) -> Value {
+    let src = &src(text);
     let v = eval_one(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
     v.pointer("x").cloned().unwrap_or(Value::Null)
 }
 fn same(a: &str, b: &str) {
     assert_eq!(x(&format!("x: {a}")), x(&format!("x: {b}")), "{a}");
 }
-fn error(src: &str, part: &str) {
-    let e = eval_one(src).expect_err(src).to_string();
+fn error(text: &str, part: &str) {
+    let src = &src(text);
+    let e = body(eval_one(src).expect_err(src)).to_string();
     assert!(e.contains(part), "{e}\n{src}");
 }
 
@@ -51,7 +65,10 @@ fn 고른_갈래만_계산한다() {
 
 #[test]
 fn 느낌표는_키나_항목을_없앤다() {
-    let v = eval_one("a: (match 1 1 -> ! else -> 2)\nb: [(match 1 1 -> ! else -> 2), 5]").unwrap();
+    let v = eval_one(&src(
+        "a: (match 1 1 -> ! else -> 2)\nb: [(match 1 1 -> ! else -> 2), 5]",
+    ))
+    .unwrap();
     assert_eq!(v.pointer("a"), None);
     assert_eq!(v.pointer("b"), Some(&Value::List(vec![Value::Int(5)])));
 }
@@ -86,7 +103,7 @@ fn 잘못_쓴_match_를_알려준다() {
 fn 스키마에도_숫자와_참거짓을_쓴다() {
     let s = |v: &str| format!("a: {v}\n$$:\n  a: 1 | 2.5 | true | -3");
     for ok in ["1", "2.5", "true", "-3", "1.0"] {
-        eval_one(&s(ok)).unwrap();
+        eval_one(&src(&s(ok))).unwrap();
     }
     error(&s("false"), "1 | 2.5 | true | -3");
     error(&s("2"), "int 2");
@@ -132,7 +149,7 @@ fn 내장_함수를_이름으로_넘긴다() {
     same("(let [abs (fn [x] 7)] (map abs [1]))", "[7]");
     same("(let [fold 5] (calc (fold - 2) * 2))", "6.0");
     same("(let [a 5 b 2] (calc (a - b) * (a + 1)))", "18.0");
-    let v = eval_one("_f: floor\nx: (@_f 3)\n$$: { _f: fn(int) -> int }").unwrap();
+    let v = eval_one(&src("_f: floor\nx: (@_f 3)\n$$: { _f: fn(int) -> int }")).unwrap();
     assert_eq!(v.pointer("x"), Some(&Value::Int(3)));
     error(
         "_f: floor\nx: (@_f 1.5)\n$$: { _f: fn(int) -> int }",
@@ -163,8 +180,17 @@ fn 함수_도구를_잘못_쓰면_알려준다() {
 fn 패치에서도_match_를_쓴다() {
     let v = Context::new()
         .eval_patched(
-            ("a", "x: 1\ny: (match @x 1 -> \"one\" else -> \"many\")"),
-            &[("p", "x: (match self 1 -> 2 else -> self)")],
+            (
+                "a",
+                &src("x: 1\ny: (match @x 1 -> \"one\" else -> \"many\")"),
+            ),
+            &[(
+                "p",
+                &format!(
+                    "#!DaUN {} patch\nx: (match self 1 -> 2 else -> self)",
+                    daun::SPEC_VERSION
+                ),
+            )],
         )
         .unwrap();
     assert_eq!(v[0].1.pointer("y"), Some(&Value::from("many")));
@@ -173,8 +199,8 @@ fn 패치에서도_match_를_쓴다() {
 #[test]
 fn 검사할_때_모르는_값의_갈래를_모두_본다() {
     let errors = |s: &str| -> Vec<(usize, usize)> {
-        let e = Context::new().check("a", s).errors;
-        e.iter().map(|e| (e.line, e.column)).collect()
+        let e = Context::new().check("a", &src(s)).errors;
+        e.iter().map(|e| (e.line - 1, e.column)).collect()
     };
     assert_eq!(errors("x: (match $m 1 -> 1 else -> 2)"), []);
     assert_eq!(

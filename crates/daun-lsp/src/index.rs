@@ -86,6 +86,8 @@ pub enum What<'a> {
     },
     /// `$$이름`
     Block,
+    /// `$$let` 에서 정한 타입 이름 (정한 자리와 쓴 자리)
+    TypeName(&'a str),
     /// 묶은 변수의 이름 (스코프 번호)
     Bind(usize),
 }
@@ -224,7 +226,11 @@ impl<'a> Index<'a> {
             ix.node(&d.body, scope, Parent::Doc(i));
             for b in &d.schemas {
                 ix.mention(bytes(b.span), What::Block);
-                ix.entries(&b.entries, scope, i, true);
+                if b.is_let() {
+                    ix.type_names(&b.entries, scope, i);
+                } else {
+                    ix.entries(&b.entries, scope, i, true);
+                }
             }
         }
         ix
@@ -475,6 +481,27 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// `$$let` 의 항목: 이름을 정한 자리와 그 스키마
+    fn type_names(&mut self, entries: &'a [SchemaEntry], scope: usize, doc: usize) {
+        for e in entries {
+            match e {
+                SchemaEntry::Field {
+                    key: SchemaKey::Path(p),
+                    schema,
+                    span,
+                    ..
+                } => {
+                    if let [Seg::Key(k)] = &p[..] {
+                        self.mention((span.start, span.start + k.len()), What::TypeName(k));
+                    }
+                    self.schema(schema, scope, doc);
+                }
+                SchemaEntry::Spread(s) => self.spread(s, scope, doc, true),
+                _ => {}
+            }
+        }
+    }
+
     fn spread(&mut self, s: &'a SchemaSpread, scope: usize, doc: usize, top: bool) {
         match s {
             SchemaSpread::Entries(e) => self.entries(e, scope, doc, top),
@@ -511,6 +538,7 @@ impl<'a> Index<'a> {
     fn schema(&mut self, s: &'a SchemaNode, scope: usize, doc: usize) {
         match &s.kind {
             SchemaKind::Type(_) | SchemaKind::Literal(_) | SchemaKind::Nothing => {}
+            SchemaKind::Named(name) => self.mention(bytes(s.span), What::TypeName(name)),
             SchemaKind::Invalid => self.bad_types.push(s),
             SchemaKind::Map(e) => self.entries(e, scope, doc, false),
             SchemaKind::List(a) | SchemaKind::Nullable(a) => self.schema(a, scope, doc),
