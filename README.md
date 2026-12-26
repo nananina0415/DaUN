@@ -296,7 +296,13 @@ gap: (twice 4)
 
 패치 파일은 원본을 알 수 없으므로 문법만 검사한다. `@이름` 모듈은 임포트하는 파일에서 위로 올라가며 처음 찾은 `daun/이름.daun` 을 읽는다 (`Module::write("daun")` 으로 만든 파일).
 
-설치 (Nix 개발 셸 사용):
+언어 서버 설치:
+
+```sh
+cargo install daun-lsp
+```
+
+저장소에서 빌드하기 (Nix 개발 셸 사용):
 
 ```sh
 nix develop -c cargo build --release -p daun-lsp   # target/release/daun-lsp
